@@ -2038,16 +2038,54 @@ async function apiExpSettings(env: Env) {
 }
 
 // Read-only rates for public ranking explanation. No OAuth tokens or private settings.
+type PointsRates = {
+  base_per_10m:number; tier1_per_10m:number; tier2_per_10m:number; tier3_per_10m:number;
+  vip_bonus_per_10m:number; mod_bonus_per_10m:number; chat_message:number;
+};
+async function loadPointsRates(env:Env):Promise<PointsRates> {
+  const bounded=(n:number)=>Math.max(0,Math.min(100000,Math.trunc(n)));
+  const base=bounded(num(env.POINTS_BASE_PER_10M,100));
+  // Before this feature the Worker paid the base rate to every viewer.
+  // Preserve that effective behavior until the broadcaster explicitly saves new rates.
+  const fallback:PointsRates={base_per_10m:base,tier1_per_10m:base,tier2_per_10m:base,tier3_per_10m:base,
+    vip_bonus_per_10m:0,mod_bonus_per_10m:0,chat_message:bounded(num(env.POINTS_CHAT_MESSAGE,10))};
+  const raw=await getMetaValue(env,"points_rates_json");
+  if (!raw) return fallback;
+  try {
+    const saved=JSON.parse(raw);
+    for(const key of Object.keys(fallback) as (keyof PointsRates)[]){
+      if(typeof saved?.[key]==="number" && Number.isInteger(saved[key]) && saved[key]>=0 && saved[key]<=100000)
+        fallback[key]=saved[key];
+    }
+  } catch {}
+  return fallback;
+}
+async function handlePointsRates(req:Request,env:Env){
+  if(!await requireBroadcasterToken(req,env))return json({ok:false,error:"unauthorized"},401);
+  if(req.method==="GET")return json({ok:true,...await loadPointsRates(env)});
+  let body:any;try{body=await req.json();}catch{return json({ok:false,error:"invalid json"},400);}
+  const rates=await loadPointsRates(env);
+  for(const key of Object.keys(rates) as (keyof PointsRates)[]){
+    const value=body?.[key];
+    if(typeof value!=="number" || !Number.isInteger(value) || value<0 || value>100000)
+      return json({ok:false,error:"invalid rate: "+key},400);
+    rates[key]=value;
+  }
+  await setMeta(env,"points_rates_json",JSON.stringify(rates));
+  return json({ok:true,...rates});
+}
+
 async function apiPublicRewardRules(env:Env):Promise<Response>{
   const exp=await apiExpSettings(env);
   if(!exp.ok)return json({ok:false,error:"exp_settings_unavailable"},503);
   const settings:any=await exp.json();
+  const rates=await loadPointsRates(env);
   return json({
     ok:true,
     source:"YURA Cloud",
     points:{
-      per_chat_message:Math.max(0,Math.trunc(num(env.POINTS_CHAT_MESSAGE,10))),
-      per_10m_presence:Math.max(0,Math.trunc(num(env.POINTS_BASE_PER_10M,100)))
+      per_chat_message:rates.chat_message,
+      per_10m_presence:rates.base_per_10m
     },
     exp:{
       per_chat_message:settings.per_message,
@@ -2224,7 +2262,7 @@ async function handleChatMessage(env: Env, event: TwitchChatEvent) {
     if (!knownBotLogin(login) && event.chatter_user_id !== env.TWITCH_BROADCASTER_ID)
       await awardExpForChat(env, event, login);
     const pointsBlacklist = await loadPointsBlacklist(env);
-    const chatPoints = Math.max(0, num(env.POINTS_CHAT_MESSAGE, 10));
+    const chatPoints = (await loadPointsRates(env)).chat_message;
     if (!knownBotLogin(login) && !pointsBlacklist.has(login) && chatPoints > 0)
       await addPoints(env, event.chatter_user_id, login, event.chatter_user_name, chatPoints, "chat message", "eventsub");
   } catch (e) {
@@ -2290,7 +2328,22 @@ function addOfflineTail(pending: PendingPresenceState, now: Date) {
 async function flushPendingPresence(env: Env, pending: PendingPresenceState, flushAt: string) {
   let totalAward = 0;
   let totalWatch = 0;
-  const ratePer10m = num(env.POINTS_BASE_PER_10M, 100);
+  const rates = await loadPointsRates(env);
+  // Only request subscription/role information when it affects configured rewards.
+  const needsTiers=[rates.tier1_per_10m,rates.tier2_per_10m,rates.tier3_per_10m].some(x=>x!==rates.base_per_10m);
+  const tierById=new Map<string,string>();
+  const tierByLogin=new Map<string,string>();
+  if(needsTiers && Object.keys(pending.users).length){
+    try {
+      const snapshot=await listCloudSubscribers(env);
+      for(const row of snapshot.rows){
+        if(row.user_id)tierById.set(row.user_id,row.tier);
+        if(row.login)tierByLogin.set(norm(row.login),row.tier);
+      }
+    } catch(e){console.warn("Points subscription lookup unavailable; using base rate",String(e));}
+  }
+  const roles=(rates.vip_bonus_per_10m>0 || rates.mod_bonus_per_10m>0) && Object.keys(pending.users).length
+    ? await loadChannelRoles(env) : null;
   const pointsBlacklist = await loadPointsBlacklist(env);
   const expBlacklist = await loadExpBlacklist(env);
   let expWatchtimeRate = 0;
@@ -2313,7 +2366,11 @@ async function flushPendingPresence(env: Env, pending: PendingPresenceState, flu
     const state = await env.DB.prepare("SELECT presence_remainder,watch_seconds,exp,exp_stream,exp_stream_key FROM accounts WHERE login=?1")
       .bind(login).first<any>();
     const remainder = Number(state?.presence_remainder ?? 0);
-    const effectiveRate = pointsBlacklist.has(login) ? 0 : ratePer10m;
+    const tier=tierById.get(user.user_id)||tierByLogin.get(login);
+    let rate=tier==="3000"?rates.tier3_per_10m:tier==="2000"?rates.tier2_per_10m:tier==="1000"?rates.tier1_per_10m:rates.base_per_10m;
+    if(roles?.vips.has("id:"+user.user_id)||roles?.vips.has("login:"+login))rate+=rates.vip_bonus_per_10m;
+    if(roles?.moderators.has("id:"+user.user_id)||roles?.moderators.has("login:"+login))rate+=rates.mod_bonus_per_10m;
+    const effectiveRate = pointsBlacklist.has(login) ? 0 : rate;
     const scaled = remainder + seconds * effectiveRate;
     const award = Math.floor(scaled / 600);
     const nextRemainder = scaled % 600;
@@ -3937,6 +3994,7 @@ export default {
     }
     if (url.pathname === "/api/status" && req.method === "GET") return json(await cloudStatus(env));
     if (url.pathname === "/api/accounts" && req.method === "GET") return apiAccounts(env);
+    if (url.pathname === "/api/points-rates" && (req.method === "GET" || req.method === "PUT")) return handlePointsRates(req,env);
     if (url.pathname === "/api/exp-settings" && req.method === "GET") return apiExpSettings(env);
     if (url.pathname === "/api/public-rewards" && req.method === "GET") return apiPublicRewardRules(env);
     if (url.pathname === "/api/exp-settings" && req.method === "PUT") return handleExpSettings(req,env);
