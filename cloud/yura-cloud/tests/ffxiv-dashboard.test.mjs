@@ -374,7 +374,7 @@ test("Dalamud informational migration edits only the existing Discord card, pres
     assert.equal(requests.filter(r=>r.method==="PATCH").length,1);
   }finally{globalThis.fetch=oldFetch;}
 });
-test("Official forwarded KazWolfe message updates only the existing Dalamud card",async()=>{
+test("Official forwarded KazWolfe message publishes a new card before deleting the previous one",async()=>{
   const guildId="911111111111111111",channelId="922222222222222222";
   const anchor="933333333333333333",thread="944444444444444444";
   const current={id:"stable-15.0.4.1",title:"Dalamud Stable 15.0.4.1",
@@ -396,9 +396,13 @@ test("Official forwarded KazWolfe message updates only the existing Dalamud card
     const path=new URL(String(url)).pathname.replace("/api/v10/","");
     const method=opts.method??"GET";
     requests.push({path,method});
-    assert.equal(path,"channels/"+channelId+"/messages/"+anchor,
-      "status updates must only touch the original card");
-    if(method==="PATCH"){
+    if(method==="DELETE"){
+      assert.equal(path,"channels/"+channelId+"/messages/"+anchor);
+      assert.equal(JSON.parse(meta.get(postKey)).anchor,live.id);
+      return new Response(null,{status:204});
+    }
+    assert.equal(path,"channels/"+channelId+"/messages");
+    if(method==="POST"){
       const payload=JSON.parse(opts.body);
       assert.equal(payload.content,"");
       assert.equal(payload.embeds[0].title,"Dalamud • status pluginów");
@@ -408,7 +412,7 @@ test("Official forwarded KazWolfe message updates only the existing Dalamud card
       assert.match(payload.embeds[0].description,/KazWolfe/);
       assert.match(payload.embeds[0].description,/Pluginy przywrócone — potwierdzono w ostatnim komunikacie/);
       assert.deepEqual(payload.allowed_mentions,{parse:[]});
-      live={...live,content:payload.content,embeds:payload.embeds};
+      live={id:"966666666666666666",content:payload.content,embeds:payload.embeds};
     }
     return new Response(JSON.stringify(live),{status:200,
       headers:{"content-type":"application/json"}});
@@ -418,14 +422,13 @@ test("Official forwarded KazWolfe message updates only the existing Dalamud card
     assert.deepEqual(await refreshFfxivDalamudStatus({DB,DISCORD_BOT_TOKEN:"test"},cfg,status),
       {checked:1,updated:1,verified:1,errors:[]});
     const saved=JSON.parse(meta.get(postKey));
-    assert.equal(saved.anchor,anchor);
+    assert.equal(saved.anchor,"966666666666666666");
     assert.equal(saved.thread,thread);
     assert.equal(saved.current.id,current.id);
     assert.equal(saved.current.dalamudStatus.messageId,status.messageId);
     assert.deepEqual(await refreshFfxivDalamudStatus({DB,DISCORD_BOT_TOKEN:"test"},cfg,status),
       {checked:1,updated:0,verified:1,errors:[]});
-    assert.equal(requests.filter(r=>r.method==="PATCH").length,1);
-    assert.equal(requests.filter(r=>r.method==="POST").length,0);
+    assert.deepEqual(requests.map(r=>r.method),["POST","DELETE"]);
   }finally{globalThis.fetch=previous;}
 });
 test("Confirmed KazWolfe Patch 7.58 notice is authoritative until superseded, preserving its date",async()=>{
@@ -447,8 +450,11 @@ test("Confirmed KazWolfe Patch 7.58 notice is authoritative until superseded, pr
     const method=opts.method??"GET";
     const path=new URL(String(url)).pathname.replace("/api/v10/","");
     operations.push(method);
-    assert.equal(path,"channels/"+channelId+"/messages/"+anchor,"no new post or history");
-    if(method==="PATCH"){
+    if(path==="channels/"+thread){return new Response(JSON.stringify({id:thread,thread_metadata:{archived:false}}),{status:200});}
+    if(path==="channels/"+thread+"/messages"&&method==="POST")return new Response(JSON.stringify({id:"977777777777777777"}),{status:200});
+    if(method==="DELETE"){assert.equal(path,"channels/"+channelId+"/messages/"+anchor);return new Response(null,{status:204});}
+    assert.equal(path,method==="POST"?"channels/"+channelId+"/messages":"channels/"+channelId+"/messages/"+anchor);
+    if(method==="PATCH"||method==="POST"){
       const body=JSON.parse(opts.body);
       assert.equal(body.content,"");
       assert.equal(body.embeds[0].url,expectedStatus.sourceUrl||"https://dalamud.dev/faq/updates/");
@@ -465,7 +471,7 @@ test("Confirmed KazWolfe Patch 7.58 notice is authoritative until superseded, pr
         assert.doesNotMatch(body.embeds[0].description,/Pluginy przywrócone/);
       }
       assert.doesNotMatch(body.embeds[0].description,/\]\(\)/,"no fake message URL");
-      message={...message,content:body.content,embeds:body.embeds};
+      message={...message,id:method==="POST"?"966666666666666666":anchor,content:body.content,embeds:body.embeds};
     }
     return new Response(JSON.stringify(message),{status:200,
       headers:{"content-type":"application/json"}});
@@ -483,7 +489,7 @@ test("Confirmed KazWolfe Patch 7.58 notice is authoritative until superseded, pr
       {checked:1,updated:0,verified:1,errors:[]});
     assert.equal(operations.filter(x=>x==="PATCH").length,1);
     // A newer official notice supersedes the 10 November confirmation,
-    // while its stable version, anchor and history thread stay unchanged.
+    // while its stable version and history thread stay unchanged.
     const newer={...seed,messageId:"955555555555555555",
       at:Date.parse("2026-11-27T12:00:00Z"),state:"unavailable",
       eta:"27 listopada 19:00",reason:"pluginy wymagają aktualizacji",
@@ -500,10 +506,11 @@ test("Confirmed KazWolfe Patch 7.58 notice is authoritative until superseded, pr
       {checked:1,updated:0,verified:1,errors:[]},
       "older confirmed notices must never overwrite newer ones");
     assert.equal(JSON.parse(meta.get(key)).current.id,current.id);
-    assert.equal(JSON.parse(meta.get(key)).anchor,anchor);
+    assert.equal(JSON.parse(meta.get(key)).anchor,"966666666666666666");
     assert.equal(JSON.parse(meta.get(key)).thread,thread);
-    assert.equal(operations.filter(x=>x==="PATCH").length,2);
-    assert.equal(operations.filter(x=>x==="POST").length,0);
+    assert.equal(operations.filter(x=>x==="PATCH").length,1);
+    assert.equal(operations.filter(x=>x==="POST").length,2);
+    assert.equal(operations.filter(x=>x==="DELETE").length,1);
   }finally{globalThis.fetch=orig;}
 });
 test("Official Patch 7.58 hero art is selected without unrelated image links",()=>{
