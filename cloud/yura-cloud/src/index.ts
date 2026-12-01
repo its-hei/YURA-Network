@@ -1587,7 +1587,7 @@ async function handleCommand(env: Env, event: TwitchChatEvent) {
       await sendChat(env,`🎟️ @${display} podaj pulę od 10 do 1 000 000 YURA, np. !autoraffle 1000.`); return;
     }
     const prize = prizeArg ? Number(prizeArg) : 1000;
-    const chatters = await getCurrentChatters(env);
+    const chatters = await qualifiedChatters(env,await getCurrentChatters(env));
     if (chatters.length < 3) { await sendChat(env,`🎟️ @${display} auto-raffle wymaga co najmniej 3 widzów.`); return; }
     const entries:YuraRaffleEntry[] = chatters.map((x:any) => ({
       userId:String(x?.user_id ?? ""),login:norm(x?.user_login ?? ""),display:String(x?.user_name ?? x?.user_login ?? "")
@@ -1862,7 +1862,7 @@ async function handleCommand(env: Env, event: TwitchChatEvent) {
       return;
     }
     if (key === "add" && target === "all") {
-      const viewers = await getCurrentChatters(env);
+      const viewers = await qualifiedChatters(env,await getCurrentChatters(env));
       let awarded = 0;
       for (const viewer of viewers) {
         const viewerLogin = norm(viewer?.user_login ?? "");
@@ -2224,14 +2224,32 @@ async function awardExpForChat(env: Env, event: TwitchChatEvent, login: string) 
 
 /* Lifetime public counts: the Twitch EventSub message ID is the dedupe key.
    This is independent of the optional verbose cloud_events history. */
-async function countStatisticsChat(env: Env, event: TwitchChatEvent, login: string): Promise<void> {
-  if (knownBotLogin(login) || event.chatter_user_id===env.TWITCH_BOT_USER_ID) return;
+async function countStatisticsChat(env: Env, event: TwitchChatEvent, login: string): Promise<boolean> {
+  if (knownBotLogin(login) || event.chatter_user_id===env.TWITCH_BOT_USER_ID) return false;
   const id=String(event.message_id||'').trim();
-  if (!id) return; // Never manufacture an ID and risk duplicate counts.
-  await env.DB.prepare(`INSERT OR IGNORE INTO stats_chat_messages
+  if (!id || !String(event.message?.text??"").trim()) return false;
+  const inserted=await env.DB.prepare(`INSERT OR IGNORE INTO stats_chat_messages
     (message_id,twitch_user_id,login,display_name,sent_at_utc)
     VALUES(?1,?2,?3,?4,?5)`)
     .bind(id,String(event.chatter_user_id||''),login,String(event.chatter_user_name||login).slice(0,120),nowIso()).run();
+  return Number(inserted.meta.changes)>0;
+}
+
+// Five distinct recorded messages over the lifetime of the viewer, not per stream.
+async function viewerQualification(env:Env,loginRaw:string,userId=""):Promise<{qualified_at:string}|null>{
+  const login=norm(loginRaw);
+  if(!login||knownBotLogin(login)||userId===env.TWITCH_BOT_USER_ID||
+    userId===env.TWITCH_BROADCASTER_ID)return null;
+  return await env.DB.prepare("SELECT qualified_at FROM viewer_chat_qualification WHERE login=?1 AND messages>=5")
+    .bind(login).first<{qualified_at:string}>();
+}
+async function qualifiedChatters(env:Env,viewers:any[]):Promise<any[]>{
+  const result:any[]=[];
+  for(const viewer of viewers){
+    if(await viewerQualification(env,String(viewer?.user_login??""),String(viewer?.user_id??"")))
+      result.push(viewer);
+  }
+  return result;
 }
 
 async function handleChatMessage(env: Env, event: TwitchChatEvent) {
@@ -2258,19 +2276,19 @@ async function handleChatMessage(env: Env, event: TwitchChatEvent) {
     }
     if (!knownBotLogin(login) && await cloudFlag(env, "cloud_timers_enabled", true))
       await env.DB.prepare("UPDATE cloud_timers SET chat_count=chat_count+1 WHERE enabled=1").run();
-    await ensureAccount(env, event.chatter_user_id, login, event.chatter_user_name);
-    if (!knownBotLogin(login) && event.chatter_user_id !== env.TWITCH_BROADCASTER_ID)
+    // The fifth distinct message itself unlocks automatic earnings.
+    const newMessage=await countStatisticsChat(env,event,login);
+    if(newMessage && await viewerQualification(env,login,event.chatter_user_id)){
+      await ensureAccount(env, event.chatter_user_id, login, event.chatter_user_name);
       await awardExpForChat(env, event, login);
-    const pointsBlacklist = await loadPointsBlacklist(env);
-    const chatPoints = (await loadPointsRates(env)).chat_message;
-    if (!knownBotLogin(login) && !pointsBlacklist.has(login) && chatPoints > 0)
-      await addPoints(env, event.chatter_user_id, login, event.chatter_user_name, chatPoints, "chat message", "eventsub");
+      const pointsBlacklist = await loadPointsBlacklist(env);
+      const chatPoints = (await loadPointsRates(env)).chat_message;
+      if (!pointsBlacklist.has(login) && chatPoints > 0)
+        await addPoints(env, event.chatter_user_id, login, event.chatter_user_name, chatPoints, "chat message", "eventsub");
+    }
   } catch (e) {
     console.warn("YURA chat side effect failed (command handler will still run)", String(e));
   }
-  // A broken chat-points path must not prevent independent stats counting.
-  try { await countStatisticsChat(env,event,login); }
-  catch (e) { console.warn('YURA stats chat count failed',String(e)); }
   try {
     await handleCommand(env, event);
   } catch (e) {
@@ -2360,8 +2378,16 @@ async function flushPendingPresence(env: Env, pending: PendingPresenceState, flu
 
   for (const [loginRaw, user] of Object.entries(pending.users)) {
     const login = norm(loginRaw);
-    const seconds = Math.max(0, Math.trunc(Number(user.seconds) || 0));
+    let seconds = Math.max(0, Math.trunc(Number(user.seconds) || 0));
     if (!login || seconds <= 0) continue;
+    const qualification=await viewerQualification(env,login,user.user_id);
+    if(!qualification)continue;
+    const since=Date.parse(qualification.qualified_at);
+    if(Number.isFinite(since)){
+      const until=Date.parse(user.last_seen_utc||flushAt);
+      seconds=Math.min(seconds,Math.max(0,Math.floor((until-since)/1000)));
+    }
+    if(seconds<=0)continue;
 
     const state = await env.DB.prepare("SELECT presence_remainder,watch_seconds,exp,exp_stream,exp_stream_key FROM accounts WHERE login=?1")
       .bind(login).first<any>();
@@ -2492,6 +2518,8 @@ async function samplePresence(env: Env, flushAccounts: boolean) {
   for (const v of viewers) {
     const login = norm(v.user_login ?? "");
     if (!login || v.user_id === env.TWITCH_BOT_USER_ID) continue;
+    const qualification=await viewerQualification(env,login,String(v.user_id??""));
+    if(!qualification){delete pending.users[login];continue;}
     presentCount++;
     const current = pending.users[login] ?? {
       user_id: String(v.user_id ?? ""),
@@ -2501,7 +2529,10 @@ async function samplePresence(env: Env, flushAccounts: boolean) {
     };
     current.user_id = String(v.user_id ?? current.user_id ?? "");
     current.display_name = String(v.user_name ?? current.display_name ?? login);
-    if (elapsed > 0) current.seconds = Math.max(0, Math.trunc(Number(current.seconds) || 0)) + elapsed;
+    const qualifiedAt=Date.parse(qualification.qualified_at);
+    const allowedElapsed=Number.isFinite(qualifiedAt)
+      ? Math.min(elapsed,Math.max(0,Math.floor((now.getTime()-qualifiedAt)/1000))) : elapsed;
+    if (allowedElapsed > 0) current.seconds = Math.max(0, Math.trunc(Number(current.seconds) || 0)) + allowedElapsed;
     current.last_seen_utc = nowText;
     pending.users[login] = current;
   }
@@ -3044,7 +3075,7 @@ async function handleDiscordMemberLeaveSettings(req: Request, env: Env) {
 }
 
 async function apiAccounts(env: Env) {
-  const rows = await env.DB.prepare(`SELECT twitch_user_id,login,display_name,points,(watch_seconds+watch_seed_seconds) watch_seconds,exp,exp_stream,exp_stream_key,last_level_up_utc,last_write_utc FROM accounts ORDER BY points DESC,display_name COLLATE NOCASE`).all<any>();
+  const rows = await env.DB.prepare(`SELECT a.twitch_user_id,a.login,a.display_name,a.points,(a.watch_seconds+a.watch_seed_seconds) watch_seconds,a.exp,a.exp_stream,a.exp_stream_key,a.last_level_up_utc,a.last_write_utc,COALESCE(q.messages,0) chat_qualification_count FROM accounts a LEFT JOIN viewer_chat_qualification q ON q.login=a.login ORDER BY a.points DESC,a.display_name COLLATE NOCASE`).all<any>();
   return json({ entries: rows.results, source: "yura-cloud", generated_at_utc: nowIso() });
 }
 
@@ -3061,7 +3092,7 @@ async function apiLeaderboardRevision(env: Env) {
   // The website checks this small token every five minutes. Bot/service accounts are excluded
   // here as well, so their point writes do not trigger a public leaderboard refresh.
   const row = await env.DB.prepare(`SELECT last_write_utc FROM accounts
-    WHERE (twitch_user_id IS NULL OR (twitch_user_id<>?1 AND twitch_user_id<>?2)) ${PUBLIC_LEADERBOARD_BOT_SQL}
+    WHERE login IN (SELECT login FROM viewer_chat_qualification WHERE messages>=5) AND (twitch_user_id IS NULL OR (twitch_user_id<>?1 AND twitch_user_id<>?2)) ${PUBLIC_LEADERBOARD_BOT_SQL}
     ORDER BY last_write_utc DESC LIMIT 1`).bind(String(env.TWITCH_BROADCASTER_ID || ""), String(env.TWITCH_BOT_USER_ID || "")).first<any>();
   return json({ ok:true, revision:String(row?.last_write_utc ?? ""), generated_at_utc:nowIso() });
 }
@@ -3069,7 +3100,7 @@ async function apiLeaderboardRevision(env: Env) {
 async function apiLeaderboard(env: Env) {
   const rows = await env.DB.prepare(`SELECT twitch_user_id,login,display_name,points,last_write_utc
     FROM accounts
-    WHERE (twitch_user_id IS NULL OR (twitch_user_id<>?1 AND twitch_user_id<>?2)) AND points>0 ${PUBLIC_LEADERBOARD_BOT_SQL}
+    WHERE login IN (SELECT login FROM viewer_chat_qualification WHERE messages>=5) AND (twitch_user_id IS NULL OR (twitch_user_id<>?1 AND twitch_user_id<>?2)) AND points>0 ${PUBLIC_LEADERBOARD_BOT_SQL}
     ORDER BY points DESC,display_name COLLATE NOCASE`).bind(String(env.TWITCH_BROADCASTER_ID || ""), String(env.TWITCH_BOT_USER_ID || "")).all<any>();
   const sourceRows = (rows.results ?? []).filter((x:any) =>
     !knownBotLogin(String(x.login ?? "")) && !knownBotLogin(String(x.display_name ?? "")));
@@ -3090,7 +3121,7 @@ async function publicLevelRows(env: Env) {
   const blacklist = await loadExpBlacklist(env);
   const rows = await env.DB.prepare(`SELECT twitch_user_id,login,display_name,exp,last_write_utc
     FROM accounts
-    WHERE twitch_user_id<>?1 AND exp>0
+    WHERE login IN (SELECT login FROM viewer_chat_qualification WHERE messages>=5) AND twitch_user_id<>?1 AND exp>0
     ORDER BY exp DESC,display_name COLLATE NOCASE`).bind(String(env.TWITCH_BROADCASTER_ID || "")).all<any>();
   return (rows.results ?? []).filter((x:any) => {
     const login = norm(String(x?.login ?? ""));
@@ -3174,13 +3205,13 @@ async function ensureMonthlyLevelProgress(env:Env):Promise<void> {
       WHERE month_key=?1 AND end_exp IS NULL`).bind(old).run();
   }
   await env.DB.prepare(`INSERT OR IGNORE INTO vip_monthly_levels(month_key,login,base_exp,created_at_utc)
-    SELECT ?1,login,MAX(0,exp),?2 FROM accounts`).bind(month,nowIso()).run();
+    SELECT ?1,a.login,MAX(0,a.exp),?2 FROM accounts a JOIN viewer_chat_qualification q ON q.login=a.login AND q.messages>=5`).bind(month,nowIso()).run();
   if (old && old!==month) {
     // The prior month's EXP leader becomes a *candidate* for the current month's
     // VIP; the public status is only updated after a successful Twitch grant.
     const winner=await env.DB.prepare(`SELECT m.login,a.twitch_user_id,a.display_name,
       MAX(0,COALESCE(m.end_exp,a.exp)-m.base_exp) AS gained_exp
-      FROM vip_monthly_levels m JOIN accounts a ON a.login=m.login
+      FROM vip_monthly_levels m JOIN viewer_chat_qualification q ON q.login=m.login AND q.messages>=5 JOIN accounts a ON a.login=m.login
       LEFT JOIN vip_permanent_awards permanent ON permanent.login=m.login
       LEFT JOIN monthly_vip_exclusions ex ON ex.login=m.login
       WHERE m.month_key=?1 AND permanent.login IS NULL AND ex.login IS NULL
@@ -3545,7 +3576,7 @@ async function apiYuraRanking(env:Env):Promise<Response> {
   const rows=await env.DB.prepare(`SELECT a.login,a.display_name,a.twitch_user_id,a.points,a.exp,
        m.base_exp, v.status permanent_vip,p.avatar_mode,p.pokemon_id,
        EXISTS(SELECT 1 FROM monthly_vip_exclusions ex WHERE ex.login=a.login) excluded
-    FROM accounts a LEFT JOIN vip_monthly_levels m ON m.month_key=?1 AND m.login=a.login
+    FROM accounts a JOIN viewer_chat_qualification q ON q.login=a.login AND q.messages>=5 LEFT JOIN vip_monthly_levels m ON m.month_key=?1 AND m.login=a.login
     LEFT JOIN vip_permanent_awards v ON v.login=a.login
     LEFT JOIN pokemon_profiles p ON p.twitch_user_id=a.twitch_user_id AND p.twitch_user_id<>''
     WHERE a.login<>'' AND (a.twitch_user_id IS NULL OR
@@ -3579,7 +3610,7 @@ async function apiYuraRanking(env:Env):Promise<Response> {
   const history=await env.DB.prepare(`SELECT m.login,m.month_key,
       COALESCE(NULLIF(a.display_name,''),m.login) AS display_name,
       MAX(0,COALESCE(m.end_exp,CASE WHEN m.month_key=?1 THEN a.exp ELSE NULL END)-m.base_exp) AS gain_exp
-    FROM vip_monthly_levels m LEFT JOIN accounts a ON a.login=m.login
+    FROM vip_monthly_levels m JOIN viewer_chat_qualification q ON q.login=m.login AND q.messages>=5 LEFT JOIN accounts a ON a.login=m.login
     WHERE (m.end_exp IS NOT NULL OR (m.month_key=?1 AND a.exp IS NOT NULL))
       AND (a.twitch_user_id IS NULL OR (a.twitch_user_id<>?2 AND a.twitch_user_id<>?3))
       AND m.login NOT IN (${RANKING_BOT_LOGINS.map(login=>`'${login}'`).join(',')})

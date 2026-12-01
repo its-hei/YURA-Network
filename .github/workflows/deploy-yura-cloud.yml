@@ -81,6 +81,9 @@ jobs:
         working-directory: cloud/yura-cloud
         run: npm ci --no-audit --no-fund
 
+      - name: Test five-message viewer qualification (local SQLite)
+        run: python3 cloud/yura-cloud/tests/test_viewer_chat_qualification.py
+
       - name: Test Pokemon Market atomic trades and expiry (local SQLite)
         run: python3 cloud/yura-cloud/tests/test_pokemon_market.py
 
@@ -193,3 +196,9 @@ jobs:
                       except (ValueError,TypeError):
                           print("FASHION VERIFIED: unreadable status")
           PY
+
+      - name: Audit viewer qualification (read only)
+        continue-on-error: true
+        working-directory: cloud/yura-cloud
+        run: |
+          npx wrangler d1 execute yura-cloud --remote --json --command="SELECT COUNT(*) AS all_accounts, SUM(CASE WHEN q.messages>=5 THEN 1 ELSE 0 END) AS qualified_accounts, SUM(CASE WHEN COALESCE(q.messages,0)=0 THEN 1 ELSE 0 END) AS no_recorded_messages, SUM(CASE WHEN COALESCE(q.messages,0)<5 THEN 1 ELSE 0 END) AS below_threshold, SUM(CASE WHEN COALESCE(q.messages,0)<5 THEN a.points ELSE 0 END) AS unqualified_current_balance FROM accounts a LEFT JOIN viewer_chat_qualification q ON q.login=a.login; SELECT COUNT(*) AS monthly_history_rows FROM vip_monthly_levels;"
