@@ -1482,6 +1482,7 @@ async function handleCommand(env: Env, event: TwitchChatEvent) {
   await warnYuraRaffleIfDue(env);
   await finishYuraRaffleIfDue(env);
   if (cmd === "!join") {
+    if(!await viewerQualification(env,login,event.chatter_user_id))return;
     const state = await getYuraRaffleState(env);
     if (!state?.active || state.mode === "auto" || Date.parse(state.endsAtUtc) <= Date.now()) return;
     if (state.mode === "jackpot") {
@@ -1840,7 +1841,7 @@ async function handleCommand(env: Env, event: TwitchChatEvent) {
     // Filter BEFORE LIMIT 5 so high-balance bots never consume a ranking slot.
     // Cloud owns !top while available; changing Desktop alone cannot fix this reply.
     const rows = await env.DB.prepare(`SELECT display_name,login,points FROM accounts
-      WHERE points>0 AND (twitch_user_id IS NULL OR (twitch_user_id<>?1 AND twitch_user_id<>?2))
+      WHERE points>0 AND login IN (SELECT login FROM viewer_chat_qualification WHERE messages>=5) AND (twitch_user_id IS NULL OR (twitch_user_id<>?1 AND twitch_user_id<>?2))
       ${PUBLIC_LEADERBOARD_BOT_SQL}
       ORDER BY points DESC, display_name COLLATE NOCASE LIMIT 5`)
       .bind(String(env.TWITCH_BROADCASTER_ID || ""), String(env.TWITCH_BOT_USER_ID || "")).all<any>();
@@ -3074,9 +3075,56 @@ async function handleDiscordMemberLeaveSettings(req: Request, env: Env) {
   return json({ok:true, enabled, guild_id:guildId, channel_id:channelId, updated_at_utc:nowIso()});
 }
 
+type Snapshot={body:string;at:number;live:boolean;month:string};
+const snapshotInFlight=new Map<string,Promise<Response>>();
+async function readSharedSnapshot(env:Env,key:string,load:()=>Promise<Response>):Promise<Response>{
+  const running=snapshotInFlight.get(key);
+  if(running)return (await running).clone();
+  const task=(async()=>{
+    const now=Date.now(),month=monthKeyWarsaw();
+    const metaKey="read_snapshot_v1_"+key,leaseKey=metaKey+"_lease";
+    let prior:Snapshot|null=null;
+    try{const raw=await getMetaValue(env,metaKey);if(raw)prior=JSON.parse(raw);}catch{}
+    const response=(x:Snapshot)=>new Response(x.body,{headers:{"content-type":"application/json; charset=utf-8","access-control-allow-origin":"*","cache-control":"no-store"}});
+    const live=(await getMetaValue(env,"stream_live"))==="1";
+    const ttl=(live?5:60)*60000;
+    if(prior&&prior.month===month&&prior.live===live&&now-prior.at<ttl)return response(prior);
+    const claim=await env.DB.prepare(`INSERT INTO meta(key,value) VALUES(?1,?2)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE CAST(meta.value AS INTEGER)<=?3`)
+      .bind(leaseKey,String(now+60000),now).run();
+    if(!claim.meta.changes){
+      if(prior&&prior.month===month)return response(prior);
+      return json({ok:false,error:"snapshot_refresh_in_progress"},503);
+    }
+    try{
+      // Another isolate might have completed its refresh immediately before our claim.
+      const raw=await getMetaValue(env,metaKey);
+      if(raw){
+        const latest:Snapshot=JSON.parse(raw);
+        if(latest.month===month&&latest.live===live&&now-latest.at<ttl)return response(latest);
+      }
+      const result=await load();
+      if(!result.ok)return result;
+      const snapshot:Snapshot={body:await result.text(),at:Date.now(),live,month};
+      // D1 rows are bounded; keep oversized results functional without persisting them.
+      if(new TextEncoder().encode(snapshot.body).length<1200000)
+        await setMeta(env,metaKey,JSON.stringify(snapshot));
+      return response(snapshot);
+    }finally{
+      await env.DB.prepare("DELETE FROM meta WHERE key=?1 AND value=?2").bind(leaseKey,String(now+60000)).run();
+    }
+  })();
+  snapshotInFlight.set(key,task);
+  try{return (await task).clone();}finally{snapshotInFlight.delete(key);}
+}
+
 async function apiAccounts(env: Env) {
   const rows = await env.DB.prepare(`SELECT a.twitch_user_id,a.login,a.display_name,a.points,(a.watch_seconds+a.watch_seed_seconds) watch_seconds,a.exp,a.exp_stream,a.exp_stream_key,a.last_level_up_utc,a.last_write_utc,COALESCE(q.messages,0) chat_qualification_count FROM accounts a LEFT JOIN viewer_chat_qualification q ON q.login=a.login ORDER BY a.points DESC,a.display_name COLLATE NOCASE`).all<any>();
-  return json({ entries: rows.results, source: "yura-cloud", generated_at_utc: nowIso() });
+  const archived=await env.DB.prepare(`SELECT b.login FROM viewer_accounts_archive_v1 b
+    WHERE NOT EXISTS(SELECT 1 FROM accounts a WHERE a.login=b.login)
+    AND NOT EXISTS(SELECT 1 FROM viewer_chat_qualification q WHERE q.login=b.login AND q.messages>=5)`).all<{login:string}>();
+  return json({ entries: rows.results, archived_logins:(archived.results??[]).map(x=>x.login),
+    qualification_schema:1, source: "yura-cloud", generated_at_utc: nowIso() });
 }
 
 
@@ -3607,17 +3655,28 @@ async function apiYuraRanking(env:Env):Promise<Response> {
   // Historical GAINS record: compare real monthly EXP deltas from checkpoints.
   // Completed months use frozen end_exp; only the active month uses live EXP.
   // History starts when the monthly checkpoints were introduced, never before.
+  const historyKey="ranking_closed_gain_v1_"+month;
+  let historicalClosed:any=null;
+  const cachedHistory=await getMetaValue(env,historyKey);
+  if(cachedHistory){historicalClosed=JSON.parse(cachedHistory);}
+  else {
   const history=await env.DB.prepare(`SELECT m.login,m.month_key,
       COALESCE(NULLIF(a.display_name,''),m.login) AS display_name,
       MAX(0,COALESCE(m.end_exp,CASE WHEN m.month_key=?1 THEN a.exp ELSE NULL END)-m.base_exp) AS gain_exp
     FROM vip_monthly_levels m JOIN viewer_chat_qualification q ON q.login=m.login AND q.messages>=5 LEFT JOIN accounts a ON a.login=m.login
-    WHERE (m.end_exp IS NOT NULL OR (m.month_key=?1 AND a.exp IS NOT NULL))
+    WHERE m.end_exp IS NOT NULL AND m.month_key<>?1
       AND (a.twitch_user_id IS NULL OR (a.twitch_user_id<>?2 AND a.twitch_user_id<>?3))
       AND m.login NOT IN (${RANKING_BOT_LOGINS.map(login=>`'${login}'`).join(',')})
       AND m.login NOT LIKE '%botrix%'
     ORDER BY gain_exp DESC,m.month_key ASC,m.login ASC LIMIT 1`)
     .bind(month,String(env.TWITCH_BROADCASTER_ID||''),String(env.TWITCH_BOT_USER_ID||'')).all<any>();
-  const historicalBest=(history.results||[]).find((r:any)=>!knownBotLogin(String(r.login||'')) && Number.isFinite(Number(r.gain_exp))) || null;
+  historicalClosed=(history.results||[]).find((r:any)=>!knownBotLogin(String(r.login||'')) && Number.isFinite(Number(r.gain_exp))) || null;
+  await setMeta(env,historyKey,JSON.stringify(historicalClosed));
+  }
+  const currentBest=entries.map((e,i)=>e).filter(e=>e.monthlyExp>=0)
+    .sort((a,b)=>b.monthlyExp-a.monthlyExp||(a.login<b.login?-1:a.login>b.login?1:0))[0];
+  const activeBest=currentBest?{login:currentBest.login,display_name:currentBest.name,month_key:month,gain_exp:currentBest.monthlyExp}:null;
+  const historicalBest=historicalClosed&&(!activeBest||Number(historicalClosed.gain_exp)>=activeBest.gain_exp)?historicalClosed:activeBest;
   // Count only completed Twitch VIP grants from the gamble feature.
   // Pending/ungranted draws must NOT increase the public counter.
   const vipWinners=await env.DB.prepare(`SELECT COUNT(*) AS total FROM vip_permanent_awards WHERE status='granted'`).first<any>();
@@ -4024,24 +4083,24 @@ export default {
       }
     }
     if (url.pathname === "/api/status" && req.method === "GET") return json(await cloudStatus(env));
-    if (url.pathname === "/api/accounts" && req.method === "GET") return apiAccounts(env);
+    if (url.pathname === "/api/accounts" && req.method === "GET") return readSharedSnapshot(env,"accounts",()=>apiAccounts(env));
     if (url.pathname === "/api/points-rates" && (req.method === "GET" || req.method === "PUT")) return handlePointsRates(req,env);
     if (url.pathname === "/api/exp-settings" && req.method === "GET") return apiExpSettings(env);
     if (url.pathname === "/api/public-rewards" && req.method === "GET") return apiPublicRewardRules(env);
     if (url.pathname === "/api/exp-settings" && req.method === "PUT") return handleExpSettings(req,env);
     if (url.pathname === "/api/points-blacklist" && req.method === "PUT") return handlePointsBlacklist(req,env);
     if (url.pathname === "/api/points-reset" && req.method === "POST") return handlePointsReset(req,env);
-    if (url.pathname === "/api/leaderboard-revision" && req.method === "GET") return apiLeaderboardRevision(env);
-    if (url.pathname === "/api/leaderboard" && req.method === "GET") return apiLeaderboard(env);
-    if (url.pathname === "/api/ranking" && req.method === "GET") return apiYuraRanking(env);
+    if (url.pathname === "/api/leaderboard-revision" && req.method === "GET") return readSharedSnapshot(env,"leaderboard_revision",()=>apiLeaderboardRevision(env));
+    if (url.pathname === "/api/leaderboard" && req.method === "GET") return readSharedSnapshot(env,"leaderboard",()=>apiLeaderboard(env));
+    if (url.pathname === "/api/ranking" && req.method === "GET") return readSharedSnapshot(env,"ranking",()=>apiYuraRanking(env));
     if (url.pathname === "/api/raffle/public" && req.method === "GET") return apiRaffleOverlayState(env);
     if (url.pathname === "/api/pokemon/collection" && req.method === "GET") return apiPokemonCollection(env);
     if (url.pathname === "/api/pokemon/market/history" && req.method === "GET") return apiPokemonMarketHistory(env);
     if (url.pathname === "/api/pokemon/market" && req.method === "GET") return apiPokemonMarket(env);
     if (url.pathname === "/api/avatars" && req.method === "GET") return apiPublicAvatarBatch(req,env);
-    if (url.pathname === "/api/public-stats" && req.method === "GET") return apiYuraPublicStats(env);
-    if (url.pathname === "/api/levels-revision" && req.method === "GET") return apiLevelsRevision(env);
-    if (url.pathname === "/api/levels" && req.method === "GET") return apiLevels(env);
+    if (url.pathname === "/api/public-stats" && req.method === "GET") return readSharedSnapshot(env,"public_stats",()=>apiYuraPublicStats(env));
+    if (url.pathname === "/api/levels-revision" && req.method === "GET") return readSharedSnapshot(env,"levels_revision",()=>apiLevelsRevision(env));
+    if (url.pathname === "/api/levels" && req.method === "GET") return readSharedSnapshot(env,"levels",()=>apiLevels(env));
     if (url.pathname === "/api/discord-member-check" && req.method === "POST") return handleDiscordMemberCheck(req,env);
     if (url.pathname === "/api/command-settings" && req.method === "PUT") return handleCommandSettings(req,env);
     if (url.pathname === "/api/discord-member-leave-settings" && req.method === "PUT") return handleDiscordMemberLeaveSettings(req,env);
@@ -4134,6 +4193,7 @@ export default {
       await recoverJackpots(env);
       await ensureMonthlyLevelProgress(env);
       if (scheduledAt.getUTCMinutes() === 0) {
+        await attemptGrantMonthlyVip(env);
         const pending=await env.DB.prepare(`SELECT login FROM vip_permanent_awards WHERE status='pending' ORDER BY created_at_utc LIMIT 5`).all<{login:string}>();
         for (const row of pending.results||[]) await tryGrantPendingPermanentVip(env,row.login);
       }

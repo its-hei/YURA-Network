@@ -82,7 +82,9 @@ jobs:
         run: npm ci --no-audit --no-fund
 
       - name: Test five-message viewer qualification (local SQLite)
-        run: python3 cloud/yura-cloud/tests/test_viewer_chat_qualification.py
+        run: |
+          python3 cloud/yura-cloud/tests/test_viewer_chat_qualification.py
+          python3 cloud/yura-cloud/tests/test_viewer_archive.py
 
       - name: Test Pokemon Market atomic trades and expiry (local SQLite)
         run: python3 cloud/yura-cloud/tests/test_pokemon_market.py
