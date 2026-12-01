@@ -14,7 +14,7 @@ export type BoardConfig={guildId:string;channelId:string;fashion:boolean;events:
 type Category="event"|"fashion"|"patch"|"dalamud";
 type Current={id:string;title:string;url:string;end?:number;image?:string;imageProxy?:string;expires?:number;
   otherEvents?:Current[];dalamudStatus?:DalamudOfficialStatus;dalamudStatusFresh?:boolean};
-type Post={anchor:string;thread:string;current:Current|null;retiredId?:string;renderRevision?:number};
+type Post={anchor:string;thread:string;current:Current|null;retiredId?:string;renderRevision?:number;pendingDelete?:string};
 const RENDER_REVISION=14;
 const ORDER:Category[]=["event","fashion","patch","dalamud"];
 const LABEL:Record<Category,string>={
@@ -236,7 +236,7 @@ function embedsFor(category:Category,x:Current|null):unknown[]{
       const confirmed=!!status;
       const label=status?.state==="available"?"🟢 Przywrócone":
         status?.state==="unavailable"?"🔴 Niedostępne":
-        status?.state==="working"?"🟠 Trwa aktualizacja":"⚪ Niepotwierdzone";
+        status?.state==="working"?"🟡 Trwa weryfikacja / aktualizacja":"⚪ Niepotwierdzone";
       title="Dalamud • status pluginów";
       description="**Pluginy:** "+(confirmed?label:"⚪ Brak potwierdzonego statusu")+
         "\n**Wersja stabilna:** "+safe(x.title.replace(/^Dalamud\s+Stable\s*/i,""),60);
@@ -264,7 +264,9 @@ function embedsFor(category:Category,x:Current|null):unknown[]{
     }
   }
   const embed:any={
-    color:FFXIV_CARD_PALETTE[category].color,title,
+    color:category==="dalamud"&&x.dalamudStatus?.state==="unavailable"?0xED4245:
+       category==="dalamud"&&x.dalamudStatus?.state==="working"?0xF0B232:
+       FFXIV_CARD_PALETTE[category].color,title,
     url:category==="fashion"?"https://fashionreportxiv.com/":
       category==="dalamud"?(x.dalamudStatus?.sourceUrl||"https://dalamud.dev/faq/updates/"):x.url,
     ...(description.trim()?{description:description.trim()}:{}),
@@ -977,20 +979,65 @@ Promise<{checked:number;updated:number;verified:number;errors:string[]}>{
   if(!ID.test(cfg.guildId)||!ID.test(cfg.channelId))
     return {checked,updated,verified,errors:["Invalid news channel"]};
   try{
-    const post=await loadPost(env,cfg,"dalamud");
+    let post=await loadPost(env,cfg,"dalamud");
     if(!post?.current)return {checked,updated,verified,errors:["Dalamud version not initialized"]};
     checked=1;
+    // Retry deletion after a successful publication if Discord was temporarily unavailable.
+    const cleanup=async (saved:Post)=>{
+      const old=saved.pendingDelete;
+      if(!old||old===saved.anchor||!ID.test(old))return saved;
+      try{await api(env,"channels/"+cfg.channelId+"/messages/"+old,"DELETE");}
+      catch(e:any){if(!/HTTP 404\b/.test(String(e?.message||e)))throw e;}
+      const next={...saved,pendingDelete:undefined};
+      await savePost(env,cfg,"dalamud",next);
+      return next;
+    };
+    post=await cleanup(post);
+    const current=post.current;
+    if(!current)return {checked,updated,verified,errors:["Dalamud version not initialized"]};
     // A missing/new source must never erase a more recent signed-off status.
-    const previous=post.current.dalamudStatus;
+    const previous=current.dalamudStatus;
     const chosen=(!status||previous&&previous.at>status.at)?previous:status;
     // No seven-day expiry: a confirmed status stays until a newer notice.
     const freshFlag=!!chosen;
-    const fresh:Current={...post.current,dalamudStatusFresh:freshFlag,
+    const fresh:Current={...current,dalamudStatusFresh:freshFlag,
       ...(chosen?{dalamudStatus:chosen}:{})};
     const layoutKey="ffxiv_dalamud_status_layout_v1_"+cfg.guildId+"_"+cfg.channelId;
     const oldLayout=await getMeta(env,layoutKey);
-    if(oldLayout!=="1"||JSON.stringify(previous)!==JSON.stringify(chosen)||
-      post.current.dalamudStatusFresh!==freshFlag){
+    // New official information gets a new message, not an edit. Repeated polls,
+    // manual historical fixtures and presentation-only refreshes stay silent.
+    const meaningful=!!chosen&&chosen.sourceKind!=="user-screenshot" &&
+      (!previous||chosen.at>=previous.at)&&
+      (!previous||chosen.messageId!==previous.messageId||chosen.excerpt!==previous.excerpt) &&
+      (!previous||chosen.state!==previous.state||chosen.eta!==previous.eta||
+        chosen.reason!==previous.reason||chosen.excerpt!==previous.excerpt);
+    if(meaningful&&chosen){
+      const desired=(embedsFor("dalamud",fresh) as any[])[0];
+      // Archive the former status once in the existing history thread, independently
+      // of the stable version number. Keep the existing thread ID after rollover.
+      if(previous){
+        const archivedKey=keyFor(cfg,"dalamud")+"_status_archived_"+previous.messageId;
+        if(await getMeta(env,archivedKey)!=="1"){
+          await threadWrite(env,post.thread,"dalamud",current,errors);
+          await putMeta(env,archivedKey,"1");
+        }
+      }
+      const created=await api(env,"channels/"+cfg.channelId+"/messages","POST",{
+        content:textFor("dalamud",fresh),embeds:[desired],allowed_mentions:NO_PINGS,
+        nonce:chosen.messageId.slice(0,25),enforce_nonce:true
+      });
+      const newId=String(created?.id??"");
+      if(!ID.test(newId)||newId===post.anchor)throw Error("Discord did not return a new Dalamud message");
+      const actual=Array.isArray(created?.embeds)?created.embeds:[];
+      if(created?.content!==textFor("dalamud",fresh)||actual[0]?.description!==desired.description)
+        throw Error("Discord did not confirm the new Dalamud status");
+      const next:Post={...post,anchor:newId,current:fresh,renderRevision:RENDER_REVISION,pendingDelete:post.anchor};
+      await savePost(env,cfg,"dalamud",next);
+      updated=1;verified=1;
+      await putMeta(env,layoutKey,"1");
+      await cleanup(next);
+    }else if(oldLayout!=="1"||JSON.stringify(previous)!==JSON.stringify(chosen)||
+      current.dalamudStatusFresh!==freshFlag){
       const path="channels/"+cfg.channelId+"/messages/"+post.anchor;
       const sent=await deliverCard(env,path,"PATCH","dalamud",fresh,errors);
       if(sent){

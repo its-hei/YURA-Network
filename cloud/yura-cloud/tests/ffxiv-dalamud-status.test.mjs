@@ -78,3 +78,15 @@ test("Confirmed KazWolfe 7.58 statement carries original date and internal prove
   assert.match(x.support,/naprawy gry/);
   assert.match(x.support,/niestandardowych repozytoriów/);
 });
+
+ test("Hotfix shutdown and post-hotfix validation supersede the old restoration",()=>{
+  const older=official("966666666666666661","Plugins are back.",now-200000);
+  const down=official("966666666666666662","The game servers are down for hotfix 7.58.",now-100000);
+  const newest=official("966666666666666663","The servers are back online. Dalamud will need to be validated.",now-1000);
+  assert.equal(parseFollowedDalamudMessages([older,down],guild,channel,now).status.state,"unavailable");
+  const result=parseFollowedDalamudMessages([older,down,newest],guild,channel,now);
+  assert.equal(result.status.messageId,newest.id);
+  assert.equal(result.status.state,"working");
+  assert.equal(result.status.eta,"");
+  assert.equal(result.status.sourceKind,"discord-follow");
+});

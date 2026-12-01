@@ -19,6 +19,7 @@ type NewsConfig = {
   dalamud: boolean;
   lodestone: boolean;
   fashionSourceChannelId: string;
+  dalamudSourceChannelId: string;
 };
 type NewsItem = { source: string; id: string; title: string; url: string; date: number; image?: string };
 const DEFAULT_GUILD = "1181989574713557082"; // Existing YURA Discord schedule server.
@@ -54,7 +55,8 @@ async function loadConfig(env: NewsEnv): Promise<NewsConfig> {
     channelId: idOK(String(saved.channelId ?? "")) ? String(saved.channelId) : "",
     fashion: saved.fashion !== false, events: saved.events !== false,
     dalamud: saved.dalamud !== false, lodestone: saved.lodestone !== false,
-    fashionSourceChannelId:idOK(String(saved.fashionSourceChannelId ?? ""))?String(saved.fashionSourceChannelId):""
+    fashionSourceChannelId:idOK(String(saved.fashionSourceChannelId ?? ""))?String(saved.fashionSourceChannelId):"",
+    dalamudSourceChannelId:idOK(String(saved.dalamudSourceChannelId ?? ""))?String(saved.dalamudSourceChannelId):""
   };
 }
 const discord=discordFfxivRequest;
@@ -319,20 +321,36 @@ export async function checkFfxivNews(env: NewsEnv, force = false, repairFashion 
     return {ok:false,status:"error",error,channel_id:channelId};
   }
 }
-// Polling #statusy is inexpensive: one Discord read every five minutes,
-// no Gateway, no Desktop PC, no polling members and no extra Discord posts.
+// Poll the local followed announcement channel hourly, independently of the output board.
+// Discover the existing mods・spam channel only when no explicit source is configured.
 export async function checkDalamudOfficialAnnouncements(env:NewsEnv,at=Date.now()){
   const cfg=await loadConfig(env);
   if(!cfg.enabled||!cfg.channelId||!cfg.dalamud)
     return {ok:true,status:"disabled"};
   try{
-    const scan=await pollFollowedDalamud(env,cfg.guildId,cfg.channelId,at);
+    let source=cfg.dalamudSourceChannelId;
+    if(!source){
+      const channels=await discord(env,"guilds/"+cfg.guildId+"/channels");
+      if(!Array.isArray(channels))throw Error("Discord guild channel list unavailable");
+      const matches=channels.filter((c:any)=>[0,5].includes(Number(c.type)) &&
+        String(c.name??"").toLowerCase().replace(/[^a-z0-9]/g,"")==="modsspam" &&
+        idOK(String(c.id??"")));
+      if(matches.length!==1)throw Error("Configure a unique Dalamud source channel (#mods・spam)");
+      source=String(matches[0].id);
+      // Do not change the destination or other news source settings.
+      const current=await loadConfig(env);
+      if(current.guildId===cfg.guildId&&!current.dalamudSourceChannelId){
+        current.dalamudSourceChannelId=source;
+        await writeMeta(env,"ffxiv_news_config_v1",JSON.stringify(current));
+      }
+    }
+    const scan=await pollFollowedDalamud(env,cfg.guildId,source,at);
     const update=await refreshFfxivDalamudStatus(env,{
       guildId:cfg.guildId,channelId:cfg.channelId,events:cfg.events,
       fashion:cfg.fashion,lodestone:cfg.lodestone,dalamud:cfg.dalamud
     },scan.status);
     const diagnostic={
-      at:new Date(at).toISOString(),inspected:scan.inspected,
+      at:new Date(at).toISOString(),sourceChannelId:source,inspected:scan.inspected,
       followed:scan.followed,qualified:scan.qualified,
       hasOfficialStatus:!!scan.status,latestId:scan.status?.messageId||"",
       state:scan.status?.state||"unknown",verified:update.verified,
@@ -368,9 +386,12 @@ export async function scheduleFfxivNews(env: NewsEnv, scheduledAt: Date) {
   }
   // Channel Following delivers NEW official messages to this channel after
   // the server subscribes. It cannot backfill pre-subscription announcements.
-  if(scheduledAt.getUTCMinutes()%5===2 ||
-     !await readMeta(env,"ffxiv_dalamud_official_status_v1"))
+  const dalamudHourlyKey="ffxiv_dalamud_hourly_v2";
+  const hour=scheduledAt.toISOString().slice(0,13);
+  if(await readMeta(env,dalamudHourlyKey)!==hour){
+    await writeMeta(env,dalamudHourlyKey,hour);
     await checkDalamudOfficialAnnouncements(env,scheduledAt.getTime());
+  }
   const t=warsawTime(scheduledAt);
   const today=t.day;
   // One-time compact Fashion text refresh. Edit the existing anchored
@@ -610,21 +631,25 @@ export async function ffxivNewsAdmin(req: Request,env:NewsEnv):Promise<Response>
     const channelId=x.channelId===undefined?prev.channelId:String(x.channelId).trim();
     const fashionSourceChannelId=x.fashionSourceChannelId===undefined
       ?prev.fashionSourceChannelId:String(x.fashionSourceChannelId).trim();
+    const dalamudSourceChannelId=x.dalamudSourceChannelId===undefined
+      ?(guildId===prev.guildId?prev.dalamudSourceChannelId:""):String(x.dalamudSourceChannelId).trim();
     if(!idOK(guildId) || (channelId&&!idOK(channelId)) ||
-      (fashionSourceChannelId&&!idOK(fashionSourceChannelId)))
+      (fashionSourceChannelId&&!idOK(fashionSourceChannelId)) ||
+      (dalamudSourceChannelId&&!idOK(dalamudSourceChannelId)))
       return newsJson({error:"Invalid guild/channel/source ID"},400);
     const cfg:NewsConfig={
-      guildId,channelId,fashionSourceChannelId,
+      guildId,channelId,fashionSourceChannelId,dalamudSourceChannelId,
       enabled:x.enabled===undefined?prev.enabled:x.enabled===true,
       fashion:x.fashion===undefined?prev.fashion:x.fashion===true,
       events:x.events===undefined?prev.events:x.events===true,
       dalamud:x.dalamud===undefined?prev.dalamud:x.dalamud===true,
       lodestone:x.lodestone===undefined?prev.lodestone:x.lodestone===true
     };
-    for(const id of [cfg.channelId,cfg.fashionSourceChannelId]) {
+    for(const id of [cfg.channelId,cfg.fashionSourceChannelId,cfg.dalamudSourceChannelId]) {
       if(!id)continue;
       if(id===prev.channelId && cfg.guildId===prev.guildId)continue;
       if(id===prev.fashionSourceChannelId && cfg.guildId===prev.guildId)continue;
+      if(id===prev.dalamudSourceChannelId && cfg.guildId===prev.guildId)continue;
       const d=await discord(env,"channels/"+id);
       if(String(d.guild_id)!==cfg.guildId || ![0,5].includes(Number(d.type)))
         return newsJson({error:"Selected Discord channel belongs to another server"},400);

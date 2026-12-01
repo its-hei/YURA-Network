@@ -1,5 +1,5 @@
 // Read ONLY announcements mirrored by Discord's Channel Following webhooks
-// into the user's existing #statusy channel. No access to another guild,
+// into the user's configured local announcement mirror. No access to another guild,
 // user token, or Discord Gateway is necessary.
 //
 // A stable version number is never evidence that all plugins work.
@@ -36,7 +36,12 @@ export function classifyDalamudAnnouncement(text:string):DalamudOfficialStatus["
   const online=/\bplugins? (?:are |is )?(?:back|working|online|available|restored|enabled)\b|\bdalamud (?:is |has been )?(?:back|working|available|restored|live)\b|\bplugin support (?:is |has been )?(?:restored|enabled)\b/i.test(content);
   const offline=/\b(?:dalamud|plugins?) (?:are |is )?(?:currently |still )?(?:disabled|unavailable|offline|down|broken|not working)\b|\b(?:dalamud|plugins?) (?:will not|won't|cannot|can't) (?:work|load|start)\b|\b(?:not available|still disabled|currently disabled|not yet supported|plugins? (?:will not|won't) work)\b/i.test(content);
   const ongoing=/\b(?:working on|investigating|still testing|still being tested|awaiting|waiting for|in progress|under maintenance|being updated|updating dalamud)\b/i.test(content);
+  // A new game hotfix may require validation even before a new stable build exists.
+  const validation=/\bdalamud (?:will need to be|needs? to be|must be|is being|has to be) (?:re)?validated\b|\bvalidat(?:ing|ion of) (?:dalamud|plugin compatibility)\b|\bchecking (?:dalamud|plugin) compatibility\b/i.test(content);
+  const maintenance=/\b(?:game |ffxiv )?servers? (?:are |have been |will be )?(?:down|offline|closed|shut down|taken offline)\b|\b(?:maintenance|hotfix) (?:has (?:started|begun)|is (?:underway|in progress))\b/i.test(content);
   if(online&&offline)return "unknown";
+  if(validation&&!online&&!offline)return "working";
+  if(maintenance&&!online&&!offline)return "unavailable";
   if(offline)return "unavailable";
   if(online)return "available";
   if(ongoing)return "working";
@@ -62,7 +67,7 @@ export function parseFollowedDalamudMessages(messages:unknown,guildId:string,
     // project or KazWolfe and actually contain a relevant statement.
     const identifiable=/kazwolfe|xivlauncher|dalamud|goatcorp/i.test(
       [author,m.author?.global_name,m.author?.username].join(" "));
-    const onTopic=/\bdalamud\b|\bplugins?\b|\bxivlauncher\b|\bpatch\s*\d+\.\d+/i.test(full);
+    const onTopic=/\bdalamud\b|\bplugins?\b|\bxivlauncher\b|\b(?:patch|hotfix)\s*\d+\.\d+/i.test(full);
     const status=classifyDalamudAnnouncement(full);
     if(!identifiable||!onTopic||status==="unknown")continue;
     // A Channel Following webhook is located in our guild, but its source
@@ -90,7 +95,7 @@ export function parseFollowedDalamudMessages(messages:unknown,guildId:string,
       excerpt:tidy(full,510),author:author||"XIVLauncher & Dalamud",
       sourceUrl:link,at:stamp,state:status,
       eta:etaMatch?tidy(etaMatch[1],100):"",
-      reason:reasonMatch?tidy(reasonMatch[1],180):""
+      reason:reasonMatch?tidy(reasonMatch[1],180):"",sourceKind:"discord-follow"
     });
   }
   candidates.sort((a,b)=>b.at-a.at||b.messageId.localeCompare(a.messageId));
