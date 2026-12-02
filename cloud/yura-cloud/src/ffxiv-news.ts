@@ -323,7 +323,7 @@ export async function checkFfxivNews(env: NewsEnv, force = false, repairFashion 
 }
 // Poll the local followed announcement channel every 15 minutes, independently of the output board.
 // Discover the existing mods・spam channel only when no explicit source is configured.
-export async function checkDalamudOfficialAnnouncements(env:NewsEnv,at=Date.now()){
+export async function checkDalamudOfficialAnnouncements(env:NewsEnv,at=Date.now(),manual=false){
   const cfg=await loadConfig(env);
   if(!cfg.enabled||!cfg.channelId||!cfg.dalamud)
     return {ok:true,status:"disabled"};
@@ -346,21 +346,21 @@ export async function checkDalamudOfficialAnnouncements(env:NewsEnv,at=Date.now(
     }
     const cursorKey="ffxiv_dalamud_cursor_v3_"+cfg.guildId+"_"+source;
     const cursor=await readMeta(env,cursorKey);
-    const scan=await pollFollowedDalamud(env,cfg.guildId,source,at,cursor);
+    const scan=await pollFollowedDalamud(env,cfg.guildId,source,at,manual?"":cursor);
     const update=await refreshFfxivDalamudStatus(env,{
       guildId:cfg.guildId,channelId:cfg.channelId,events:cfg.events,
       fashion:cfg.fashion,lodestone:cfg.lodestone,dalamud:cfg.dalamud
-    },scan.status);
+    },scan.status,manual);
     const diagnostic={
       at:new Date(at).toISOString(),sourceChannelId:source,inspected:scan.inspected,
       followed:scan.followed,qualified:scan.qualified,
       hasOfficialStatus:!!scan.status,latestId:scan.status?.messageId||"",
-      state:scan.status?.state||"unknown",verified:update.verified,
-      errors:update.errors
+      state:scan.status?.state||"unknown",servers:scan.status?.servers||"unknown",patch:scan.status?.patch||"",
+      updated:update.updated,verified:update.verified,errors:update.errors
     };
-    if(update.errors.length===0&&update.verified===1&&scan.lastId&&scan.lastId!==cursor)
+    if(update.errors.length===0&&update.verified===1&&scan.lastId&&(!idOK(cursor)||BigInt(scan.lastId)>BigInt(cursor)))
       await writeMeta(env,cursorKey,scan.lastId);
-    if(!cursor||scan.lastId!==cursor||update.updated||update.errors.length)
+    if(manual||!cursor||scan.lastId!==cursor||update.updated||update.errors.length)
       await writeMeta(env,"ffxiv_dalamud_official_status_v1",JSON.stringify(diagnostic).slice(0,1350));
     return {ok:update.errors.length===0,...diagnostic};
   }catch(e:any){
@@ -679,6 +679,10 @@ export async function ffxivNewsAdmin(req: Request,env:NewsEnv):Promise<Response>
     // Both CHECK NOW and PUBLISH LATEST refresh the four persistent messages.
     // Neither creates a duplicate when source content is unchanged.
     const r=await checkFfxivNews(env,true,x.action==="publish-latest");
+    // Manual refresh also scans the official announcement mirror, including
+    // recent messages already passed by an old parser/cursor.
+    const dalamud=await checkDalamudOfficialAnnouncements(env,Date.now(),true);
+    const result={...r,dalamud_official:dalamud};
     if(x.action==="publish-latest"){
       const cfg=await loadConfig(env);
       if(cfg.enabled&&cfg.channelId){
@@ -689,10 +693,10 @@ export async function ffxivNewsAdmin(req: Request,env:NewsEnv):Promise<Response>
         await writeMeta(env,"ffxiv_card_palette_v11_result",JSON.stringify(palette).slice(0,1900));
         if(palette.checked===4&&palette.verified===4&&!palette.errors.length)
           await writeMeta(env,"ffxiv_card_palette_v11_embed_repair_20261122","done");
-        return newsJson({...r,palette},r.ok?200:502);
+        return newsJson({...result,palette},r.ok?200:502);
       }
     }
-    return newsJson(r,r.ok?200:502);
+    return newsJson(result,r.ok?200:502);
   }
   return newsJson({error:"Method not allowed"},405);
 }

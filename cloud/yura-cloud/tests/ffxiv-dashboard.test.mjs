@@ -944,3 +944,28 @@ test("existing blank Fashion card is repaired in-place after source cursor was a
     assert.equal(repaired.renderRevision,14);
   }finally{globalThis.fetch=originalFetch;}
 });
+
+test("Manual Dalamud check repairs a stale visible embed without duplicate posts",async()=>{
+  const guildId="911111111111111111",channelId="922222222222222222",anchor="933333333333333333",thread="944444444444444444";
+  const status=confirmedPatch758Announcement();
+  const current={id:"stable",title:"Dalamud Stable",url:"https://github.com/goatcorp/dalamud-distrib",dalamudStatus:status,dalamudStatusFresh:true};
+  const key="ffxiv_board_v3_"+guildId+"_"+channelId+"_dalamud";
+  const meta=new Map([[key,JSON.stringify({anchor,thread,current,renderRevision:14})],["ffxiv_dalamud_status_layout_v2_"+guildId+"_"+channelId,"1"]]);
+  const DB={prepare:()=>({bind:(...args)=>({first:async()=>({value:meta.get(args[0])??""}),run:async()=>{meta.set(args[0],args[1]);return {meta:{changes:1}};}})})};
+  const cfg={guildId,channelId,events:true,fashion:true,lodestone:true,dalamud:true};
+  const orig=globalThis.fetch,ops=[];
+  let message={id:anchor,content:"",embeds:[{title:"outdated"}]};
+  globalThis.fetch=async(url,opts={})=>{
+    const method=opts.method??"GET";ops.push(method);
+    assert.equal(new URL(String(url)).pathname,"/api/v10/channels/"+channelId+"/messages/"+anchor);
+    if(method==="PATCH"){const p=JSON.parse(opts.body);message={...message,content:p.content,embeds:p.embeds};}
+    return new Response(JSON.stringify(message),{status:200,headers:{"content-type":"application/json"}});
+  };
+  try{
+    assert.deepEqual(await refreshFfxivDalamudStatus({DB,DISCORD_BOT_TOKEN:"test"},cfg,status,true),{checked:1,updated:1,verified:1,errors:[]});
+    assert.deepEqual(ops,["GET","PATCH","GET"]);
+    ops.length=0;
+    assert.deepEqual(await refreshFfxivDalamudStatus({DB,DISCORD_BOT_TOKEN:"test"},cfg,status,true),{checked:1,updated:0,verified:1,errors:[]});
+    assert.deepEqual(ops,["GET"]);
+  }finally{globalThis.fetch=orig;}
+});

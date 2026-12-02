@@ -956,7 +956,7 @@ Promise<{checked:number;updated:number;verified:number;errors:string[]}>{
 // releases. They must never generate history entries, duplicate announcements
 // or overwrite the stable version source.
 export async function refreshFfxivDalamudStatus(env:Env,cfg:BoardConfig,
-  status:DalamudOfficialStatus|null):
+  status:DalamudOfficialStatus|null,verifyLive=false):
 Promise<{checked:number;updated:number;verified:number;errors:string[]}>{
   let checked=0,updated=0,verified=0;
   const errors:string[]=[];
@@ -1001,8 +1001,16 @@ Promise<{checked:number;updated:number;verified:number;errors:string[]}>{
       if(previous){
         const archivedKey=keyFor(cfg,"dalamud")+"_status_archived_"+previous.messageId;
         if(await getMeta(env,archivedKey)!=="1"){
-          await threadWrite(env,post.thread,"dalamud",current,errors);
-          await putMeta(env,archivedKey,"1");
+          // Keep the previous status in D1 even if Discord has removed or
+          // locked the old history thread. A broken archive must not block
+          // an official availability update.
+          await putMeta(env,archivedKey+"_backup",JSON.stringify(current));
+          try{
+            await threadWrite(env,post.thread,"dalamud",current,errors);
+            await putMeta(env,archivedKey,"1");
+          }catch(e:any){
+            errors.push("dalamud history: "+String(e?.message||e).slice(0,140));
+          }
         }
       }
       const created=await api(env,"channels/"+cfg.channelId+"/messages","POST",{
@@ -1019,24 +1027,29 @@ Promise<{checked:number;updated:number;verified:number;errors:string[]}>{
       updated=1;verified=1;
       await putMeta(env,layoutKey,"1");
       await cleanup(next);
-    }else if(oldLayout!=="1"||JSON.stringify(previous)!==JSON.stringify(chosen)||
-      current.dalamudStatusFresh!==freshFlag){
+    }else{
       const path="channels/"+cfg.channelId+"/messages/"+post.anchor;
+      const desired=(embedsFor("dalamud",fresh) as any[])[0];
+      const matches=(message:any)=>{
+        const actual=Array.isArray(message?.embeds)?message.embeds:[];
+        return message?.content===textFor("dalamud",fresh)&&actual.length===1&&
+          actual[0]?.title===desired.title&&actual[0]?.description===desired.description&&
+          actual[0]?.url===desired.url&&Number(actual[0]?.color)===Number(desired.color);
+      };
+      const dirty=oldLayout!=="1"||JSON.stringify(previous)!==JSON.stringify(chosen)||
+        current.dalamudStatusFresh!==freshFlag;
+      if(!dirty&&(!verifyLive||matches(await api(env,path))))return {checked,updated,verified:1,errors};
       const sent=await deliverCard(env,path,"PATCH","dalamud",fresh,errors);
       if(sent){
         updated=1;
         const message=await api(env,path);
-        const desired=(embedsFor("dalamud",fresh) as any[])[0];
-        const actual=Array.isArray(message?.embeds)?message.embeds:[];
-        if(message?.content===textFor("dalamud",fresh)&&actual.length===1&&
-          actual[0]?.title===desired.title&&actual[0]?.description===desired.description&&
-          actual[0]?.url===desired.url){
+        if(matches(message)){
           verified=1;
           await savePost(env,cfg,"dalamud",{...post,current:fresh});
           await putMeta(env,layoutKey,"1");
         }else errors.push("Discord did not confirm Dalamud status embed");
       }else errors.push("Discord rejected Dalamud status edit");
-    }else verified=1;
+    }
   }catch(e:any){errors.push("dalamud-status: "+String(e?.message||e).slice(0,180));}
   return {checked,updated,verified,errors};
 }
