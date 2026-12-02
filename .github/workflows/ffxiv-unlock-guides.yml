@@ -1,0 +1,64 @@
+name: FFXIV automatic unlock guides
+
+on:
+  schedule:
+    - cron: '30 7 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'cloud/tools/ffxiv_unlock_guide.py'
+      - 'cloud/tools/test_ffxiv_unlock_guide.py'
+      - '.github/workflows/ffxiv-unlock-guides.yml'
+
+permissions:
+  contents: write
+concurrency:
+  group: ffxiv-unlock-guide-generation
+  cancel-in-progress: false
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install local renderer
+        run: python -m pip install Pillow==11.3.0 beautifulsoup4==4.13.4
+      - name: Test source parser and layout
+        run: python cloud/tools/test_ffxiv_unlock_guide.py
+      - name: Prepare isolated public output branch
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ffxiv-guides"
+          if git ls-remote --exit-code origin refs/heads/ffxiv-guides >/dev/null; then
+            git fetch origin refs/heads/ffxiv-guides:refs/remotes/origin/ffxiv-guides
+            git worktree add --detach "$out" origin/ffxiv-guides
+          else
+            git worktree add --detach "$out" HEAD
+            git -C "$out" switch --orphan ffxiv-guides
+          fi
+      - name: Render only new content patches from official notes
+        run: python cloud/tools/ffxiv_unlock_guide.py --out "$RUNNER_TEMP/ffxiv-guides" --limit 3
+      - name: Publish immutable guide images and manifest
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ffxiv-guides"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- manifest.json
+          if test -d guides; then git add -- guides; fi
+          if git diff --cached --quiet; then echo 'No new guide'; exit 0; fi
+          git commit -m 'Update FFXIV unlock guides'
+          git push origin HEAD:refs/heads/ffxiv-guides
+      - name: Save guide preview artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffxiv-unlock-guides
+          path: |
+            ${{ runner.temp }}/ffxiv-guides/manifest.json
+            ${{ runner.temp }}/ffxiv-guides/guides/**/*.png
+          retention-days: 7

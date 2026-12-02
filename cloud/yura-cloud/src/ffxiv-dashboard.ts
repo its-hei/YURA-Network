@@ -7,13 +7,13 @@ import {isCurrentFashion,reportWeek} from "./ffxiv-fashion-website.ts";
 import {mergeDalamudStatus,normalizeDalamudStatus,type DalamudOfficialStatus} from "./ffxiv-dalamud-status.ts";
 
 interface Env {DB:D1Database; DISCORD_BOT_TOKEN?:string}
-export type SourceItem={source:string;id:string;title:string;url:string;date:number;image?:string;imageProxy?:string};
+export type SourceItem={source:string;id:string;title:string;url:string;date:number;image?:string;imageProxy?:string;guideImage?:string};
 export type Sources={
   fashion?:SourceItem;patch?:SourceItem;dalamud?:SourceItem;events:LiveEvent[]|null;
 };
 export type BoardConfig={guildId:string;channelId:string;fashion:boolean;events:boolean;dalamud:boolean;lodestone:boolean};
 type Category="event"|"fashion"|"patch"|"dalamud";
-type Current={id:string;title:string;url:string;end?:number;image?:string;imageProxy?:string;expires?:number;
+type Current={id:string;title:string;url:string;end?:number;image?:string;imageProxy?:string;guideImage?:string;expires?:number;
   otherEvents?:Current[];dalamudStatus?:DalamudOfficialStatus;dalamudStatusFresh?:boolean};
 type Post={anchor:string;thread:string;current:Current|null;retiredId?:string;renderRevision?:number;pendingDelete?:string};
 const RENDER_REVISION=14;
@@ -121,7 +121,8 @@ function toCurrent(category:Category,item:SourceItem|LiveEvent|undefined,at:numb
   return {id:x.id,title:x.title,url:x.url,
     ...(category==="fashion"?{expires:nextTuesdayResetUTC(at)}:{}),
     ...(x.image?{image:x.image}:{}),
-    ...(x.imageProxy?{imageProxy:x.imageProxy}:{})};
+    ...(x.imageProxy?{imageProxy:x.imageProxy}:{}),
+    ...(x.guideImage?{guideImage:x.guideImage}:{})};
 }
 // The event post stores ALL verified active events in its single existing D1
 // record. Previous single-event records remain valid without a migration.
@@ -227,7 +228,7 @@ function embedsFor(category:Category,x:Current|null):unknown[]{
       description="";
       break;
     case "patch":
-      description="Oficjalne informacje o aktualizacji FFXIV.";
+      description="Oficjalne informacje o aktualizacji FFXIV."+(x.guideImage?"\nUnlock Guide • nowe aktywności i wymagania.":"");
       break;
     case "dalamud": {
       const status=x.dalamudStatus?normalizeDalamudStatus(x.dalamudStatus):undefined;
@@ -269,6 +270,9 @@ function embedsFor(category:Category,x:Current|null):unknown[]{
         ((category==="event"||category==="patch")&&/(?:^|\.)finalfantasyxiv\.com$/.test(img.hostname))))
         embed.image={url:category==="fashion"?publicFashionImageUrl(x.image)||img.toString():img.toString()};
     }catch{}
+  }
+  if(category==="patch"&&x.guideImage&&/^https:\/\/raw\.githubusercontent\.com\/its-hei\/YURA-Network\/ffxiv-guides\/guides\/\d+\.\d+\/[a-f0-9]{16}\.png$/.test(x.guideImage)){
+    embed.image={url:x.guideImage};
   }
   // Linked reset title and attached infographic render as a single card.
   return [embed];
@@ -1425,7 +1429,7 @@ function sameSharedSection(cat:Category,a:Current|null,b:Current|null){
     const x=a?.dalamudStatus,y=b?.dalamudStatus;
     return (!!a===!!b)&&x?.state===y?.state&&x?.servers===y?.servers&&x?.patch===y?.patch&&x?.messageId===y?.messageId;
   }
-  return !changed(a,b)&&a?.title===b?.title&&a?.end===b?.end&&a?.expires===b?.expires;
+  return !changed(a,b)&&a?.title===b?.title&&a?.end===b?.end&&a?.expires===b?.expires&&a?.guideImage===b?.guideImage;
 }
 async function applyShared(env:Env,cfg:BoardConfig,p:SharedBoard,next:SharedBoard["sections"],verify=false,verifiedFashion?:Blob){
   const errors:string[]=[],changes=ORDER.filter(cat=>!sameSharedSection(cat,p.sections[cat],next[cat]));
@@ -1448,7 +1452,7 @@ async function applyShared(env:Env,cfg:BoardConfig,p:SharedBoard,next:SharedBoar
       if(a?.url)next.fashion={...next.fashion,image:String(a.url),imageProxy:String(a.proxy_url||"")};
     }
     const desired=renderSharedFfxivEmbeds(next);
-    if(!sharedMatches(live,desired,next.fashion)||p.sections.fashion?.id!==next.fashion?.id)await publishShared(env,cfg,p,next,live,verifiedFashion);
+    if(!sharedMatches(live,desired,next.fashion)||p.sections.fashion?.id!==next.fashion?.id||p.sections.patch?.guideImage!==next.patch?.guideImage)await publishShared(env,cfg,p,next,live,verifiedFashion);
     if(p.sections.fashion&&!next.fashion)p.retiredFashion=p.sections.fashion.id;
     p.sections=next;p.ready=true;await saveShared(env,cfg,p);
   }

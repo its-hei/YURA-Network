@@ -4,6 +4,7 @@ import {discordFfxivRequest} from "./ffxiv-discord-api";
 import {updateSharedFfxiv, expireSharedFfxiv, verifySharedFashion, refreshSharedDalamud, hasCurrentSharedFashion, type SourceItem} from "./ffxiv-dashboard";
 import {pollFollowedFashion, acknowledgeFashionPoll, type FashionPoll} from "./ffxiv-fashion-follow";
 import {extractOfficialPatchHero} from "./ffxiv-patch-hero.ts";
+import {guideForPatch} from "./ffxiv-unlock-guide.ts";
 import {pollFollowedDalamud} from "./ffxiv-dalamud-status.ts";
 import {fashionPeriod,isCurrentFashion,fetchPublisherFashion,FASHION_HOME,FASHION_PNG} from "./ffxiv-fashion-website.ts";
 // Twitch broadcaster/Admin authentication is performed by the main Worker router.
@@ -274,6 +275,8 @@ export async function checkFfxivNews(env: NewsEnv, force = false, repairFashion 
         try{
           const hero=extractOfficialPatchHero(await fetchText(newest.url),newest.url);
           if(hero)sources.patch={...newest,image:hero};
+          const guide=await guideForPatch(newest.title);
+          if(guide)sources.patch={...sources.patch,guideImage:guide};
         }catch(e:any){
           // The article is still valid if media is temporarily inaccessible.
           // Existing art is retained and Cloud can retry at the next check.
