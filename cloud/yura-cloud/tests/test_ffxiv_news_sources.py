@@ -52,20 +52,15 @@ try:
 except Exception as exc:
     print("FASHION SITE diagnostic:",type(exc).__name__)
 
-# Determine how the public page binds its weekly data and current image.
+# Public state endpoint discovered in publisher's own frontend.
 try:
-    from urllib.parse import urljoin, urlsplit
-    sources=[("inline",html)]
-    for src in re.findall(r'<script[^>]+src=["\']([^"\']+)',html,re.I):
-        url=urljoin("https://fashionreportxiv.com/",src)
-        if urlsplit(url).hostname!="fashionreportxiv.com": continue
-        with urlopen(Request(url,headers={"User-Agent":"YURA-Cloud-FFXIV-News-Smoke/1.1"}),timeout=8) as resp:
-            sources.append((url,resp.read(500000).decode("utf-8","ignore")))
-    for name,source in sources:
-        snippets=[]
-        for m in re.finditer(r'fetch\s*\(|axios\.|XMLHttpRequest|hint\.png|weekNumber|currentWeek|reportVersion|week-number|/api/',source,re.I):
-            snippet=re.sub(r'\s+',' ',source[max(0,m.start()-55):m.end()+150])
-            if snippet not in snippets: snippets.append(snippet)
-        print("FASHION PUBLIC DATA",name, json.dumps(snippets[:24])[:5500])
+    with urlopen(Request("https://fashionreportxiv.com/api/report-state",headers={"User-Agent":"YURA-Cloud-FFXIV-News-Smoke/1.1","Accept":"application/json"}),timeout=10) as resp:
+        state=json.loads(resp.read(1500000))
+    def summarize(value,depth=0):
+        if depth>=3:return type(value).__name__
+        if isinstance(value,dict):return {k:summarize(v,depth+1) for k,v in list(value.items())[:35]}
+        if isinstance(value,list):return {"count":len(value),"first":summarize(value[0],depth+1) if value else None}
+        return str(value)[:100] if isinstance(value,(int,str,bool)) else None
+    print("FASHION REPORT STATE:",json.dumps(summarize(state))[:4000])
 except Exception as exc:
-    print("FASHION PUBLIC DATA diagnostic:",type(exc).__name__)
+    print("FASHION REPORT STATE diagnostic:",type(exc).__name__,str(exc)[:100])

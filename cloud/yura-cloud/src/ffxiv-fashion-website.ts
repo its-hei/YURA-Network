@@ -1,6 +1,7 @@
 // Free, bounded, fail-closed website fallback for missing weekly Fashion art.
 export const FASHION_HOME="https://fashionreportxiv.com/";
 export const FASHION_PNG=FASHION_HOME+"hint.png";
+export const FASHION_STATE=FASHION_HOME+"api/report-state";
 const RESET_460=Date.UTC(2026,10,24,8), WEEK=7*86400000;
 export function fashionPeriod(at=Date.now()){
   const delta=Math.floor((at-RESET_460)/WEEK)+1;
@@ -28,6 +29,22 @@ export function publisherPageWeek(html:string):number|null{
   const text=html.replace(/<!--[\s\S]*?-->/g," ").replace(/<(script|style|select)\b[^>]*>[\s\S]*?<\/\1>/gi," ").replace(/<[^>]*>/g," ");
   return onlyWeek(text);
 }
+// The publisher's own public frontend fetches /api/report-state.
+// Only explicit week fields on the current report, never historic arrays.
+export function publisherStateWeek(value:any):number|null{
+  const fields=["week","weekNumber","week_number","currentWeek","current_week","reportWeek","report_week","fashionWeek","fashion_week"];
+  const objects=[value,value?.current,value?.report,value?.currentReport,value?.current_report,value?.state,value?.data];
+  const found=new Set<number>();
+  for(const obj of objects){
+    if(!obj||typeof obj!=="object"||Array.isArray(obj))continue;
+    for(const key of fields){
+      const raw=obj[key];
+      const m=String(raw??"").match(/^(?:week\s*#?\s*)?(\d{3,4})$/i);
+      if(m)found.add(Number(m[1]));
+    }
+  }
+  return found.size===1?[...found][0]:null;
+}
 export function imageMetadataWeek(bytes:Uint8Array):number|null{
   if(bytes.length<33||!bytes.slice(0,8).every((v,i)=>v===[137,80,78,71,13,10,26,10][i]))return null;
   const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength),decode=new TextDecoder();
@@ -52,11 +69,21 @@ export function imageMetadataWeek(bytes:Uint8Array):number|null{
 export type PublisherResult={status:string;week:number;hash?:string;blob?:Blob;modified?:number};
 export async function fetchPublisherFashion(at=Date.now(),previous?:{week:number;hash:string},get:typeof fetch=fetch):Promise<PublisherResult>{
   const period=fashionPeriod(at),result={week:period.week};
-  const page=await get(FASHION_HOME,{redirect:"manual",headers:{accept:"text/html","cache-control":"no-cache"},signal:AbortSignal.timeout(8000)});
-  if(!page.ok)return {...result,status:"website-page-unavailable"};
-  const html=await page.text();
-  if(html.length>1500000)return {...result,status:"website-page-too-large"};
-  const pageWeek=publisherPageWeek(html);
+  let pageWeek:number|null=null;
+  try{
+    const state=await get(FASHION_STATE,{redirect:"manual",headers:{accept:"application/json","cache-control":"no-cache"},signal:AbortSignal.timeout(8000)});
+    if(state.ok){
+      const raw=await state.text();
+      if(raw.length<=1500000)pageWeek=publisherStateWeek(JSON.parse(raw));
+    }
+  }catch{}
+  if(pageWeek===null){
+    const page=await get(FASHION_HOME,{redirect:"manual",headers:{accept:"text/html","cache-control":"no-cache"},signal:AbortSignal.timeout(8000)});
+    if(page.ok){
+      const html=await page.text();
+      if(html.length<=1500000)pageWeek=publisherPageWeek(html);
+    }
+  }
   if(pageWeek!==null&&pageWeek!==period.week)return {...result,status:"website-old-week"};
   const response=await get(FASHION_PNG,{redirect:"manual",headers:{accept:"image/png","cache-control":"no-cache"},signal:AbortSignal.timeout(8000)});
   if(!response.ok||!/^image\/png(?:;|$)/i.test(response.headers.get("content-type")||""))return {...result,status:"website-image-unavailable"};

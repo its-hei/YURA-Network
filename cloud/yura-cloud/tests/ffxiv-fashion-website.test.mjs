@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {fashionPeriod,isCurrentFashion,publisherPageWeek,imageMetadataWeek,fetchPublisherFashion} from "../src/ffxiv-fashion-website.ts";
+import {fashionPeriod,isCurrentFashion,publisherPageWeek,publisherStateWeek,imageMetadataWeek,fetchPublisherFashion} from "../src/ffxiv-fashion-website.ts";
 const now=Date.UTC(2026,11,2,12),period=fashionPeriod(now);
 function png(week){
  const buf=new Uint8Array(24000);buf.set([137,80,78,71,13,10,26,10]);
@@ -18,6 +18,8 @@ test("Tuesday UTC boundary rejects older Discord and website reports",()=>{
  assert.equal(imageMetadataWeek(png(461)),461);
 });
 test("Website accepts current verified image but rejects stale weeks and repeat hashes",async()=>{
+ assert.equal(publisherStateWeek({currentWeek:462,history:[{week:461}]}),462);
+ assert.equal(publisherStateWeek({week:461,currentWeek:462}),null);
  const good=await fetchPublisherFashion(now,undefined,fake("<h2>Week 462</h2>",462,new Date(now).toUTCString()));
  assert.equal(good.status,"website-verified");assert.ok(good.blob);
  const old=await fetchPublisherFashion(now,undefined,fake("<h2>Week 462</h2>",461,new Date(now).toUTCString()));
@@ -26,4 +28,12 @@ test("Website accepts current verified image but rejects stale weeks and repeat 
  assert.equal(repeated.status,"website-unchanged-old-image");
  const noDate=await fetchPublisherFashion(now,undefined,fake("<h2>Week 461</h2>",462,new Date(now).toUTCString()));
  assert.equal(noDate.status,"website-old-week");
+});
+
+test("Publisher public state is preferred to Javascript shell",async()=>{
+ const get=async url=>{
+   if(String(url).endsWith("/api/report-state"))return new Response(JSON.stringify({currentWeek:461}));
+   throw Error("Must not fetch image of an explicitly old week");
+ };
+ assert.equal((await fetchPublisherFashion(now,undefined,get)).status,"website-old-week");
 });
