@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "patches": {
+    "7.58": {
+      "version": "7.58",
+      "source": "https://na.finalfantasyxiv.com/lodestone/topics/detail/27a249e737d7b041332c7018949035b03d62c081/",
+      "status": "no-unlocks"
+    },
+    "7.57": {
+      "version": "7.57",
+      "source": "https://na.finalfantasyxiv.com/lodestone/topics/detail/6f063f4b9a856812a296954827b771da1426b4fb/",
+      "status": "no-unlocks"
+    },
+    "7.56": {
+      "version": "7.56",
+      "source": "https://na.finalfantasyxiv.com/lodestone/topics/detail/a8a526ad64db45c8ca8d1c7fdcce8a5eedaa18bc/",
+      "status": "ready",
+      "panels": 3,
+      "path": "guides/7.56/5ffbd5f5dec2bcff.png"
+    }
+  }
+}
