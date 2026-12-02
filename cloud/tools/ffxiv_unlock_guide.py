@@ -91,7 +91,10 @@ def details(nodes):
         # Prefer the exact location cell/line instead of adjacent prose.
         for i,ln in enumerate(ls):
             if re.search(r"\(X:\s*[\d.]+\s+Y:\s*[\d.]+\)",ln):
-                result.append(ln[:130])
+                if "???" in ln or ln.startswith("Speak with"):
+                    explicit=re.search(r"(?:in |at )?([A-Za-z][A-Za-z'’\- ]{1,55})\s*\(X:\s*([\d.]+)\s+Y:\s*([\d.]+)\)",ln)
+                    result.append(clean(explicit[0]).removeprefix("in ").removeprefix("at ") if explicit else ln[:130])
+                else: result.append(ln[:130])
                 if i+1<len(ls) and re.fullmatch(r"[A-Za-z][A-Za-z'’\- ]{1,60}",ls[i+1]) and not re.search(r"level|requirement|players|party size|time limit",ls[i+1],re.I):
                     result.append("NPC: "+ls[i+1])
                 break
@@ -182,11 +185,11 @@ def place_text(draw,text,xy,w,h,size,color,bold=False,serif=False,center=False):
         draw.text((x+dx,y),ln,font=f,fill=color,stroke_width=1,stroke_fill="#10141c")
         y+=step
     return y
-def get_art(urls):
+def get_art(urls,hero=False):
     for url in urls[:5]:
         try:
             img=Image.open(io.BytesIO(fetch(url))).convert("RGB")
-            if img.width>=440 and img.height>=230: return img
+            if img.width>=440 and img.height>=(100 if hero else 230): return img
         except Exception as exc: print("Image unavailable:",type(exc).__name__)
     return None
 def gradient(img,left=220,right=10):
@@ -257,7 +260,11 @@ def main():
             continue
         if len(cards)>12: raise RuntimeError("Too many sections for current layout; do not silently omit content")
         print("Panels:",json.dumps([{"category":c["category"],"title":c["title"],"details":c["details"],"images":len(c["images"])} for c in cards],ensure_ascii=False),flush=True)
-        hero=get_art(art[:1])
+        # Lodestone article hero is a wide banner (often under 230px tall).
+        # Identify it by the exact article filename rather than the first icon.
+        aid=article_id(url)
+        hero_urls=[a for a in art if re.fullmatch(r"/t/"+aid+r"\.(?:jpg|jpeg|png|webp)",urlsplit(a).path,re.I)]
+        hero=get_art(hero_urls,hero=True)
         if hero is None: raise RuntimeError("Official hero image unavailable")
         tmp=out/"guide-tmp.png"
         render(version,cards,hero,tmp)
