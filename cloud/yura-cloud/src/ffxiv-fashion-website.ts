@@ -33,7 +33,7 @@ export function publisherPageWeek(html:string):number|null{
 // Only explicit week fields on the current report, never historic arrays.
 export function publisherStateWeek(value:any):number|null{
   const fields=["week","weekNumber","week_number","currentWeek","current_week","reportWeek","report_week","fashionWeek","fashion_week"];
-  const objects=[value,value?.current,value?.report,value?.currentReport,value?.current_report,value?.state,value?.data];
+  const objects=[value?.lastOptions,value,value?.current,value?.report,value?.currentReport,value?.current_report,value?.state,value?.data];
   const found=new Set<number>();
   for(const obj of objects){
     if(!obj||typeof obj!=="object"||Array.isArray(obj))continue;
@@ -74,7 +74,15 @@ export async function fetchPublisherFashion(at=Date.now(),previous?:{week:number
     const state=await get(FASHION_STATE,{redirect:"manual",headers:{accept:"application/json","cache-control":"no-cache"},signal:AbortSignal.timeout(8000)});
     if(state.ok){
       const raw=await state.text();
-      if(raw.length<=1500000)pageWeek=publisherStateWeek(JSON.parse(raw));
+      if(raw.length<=1500000){
+        const data=JSON.parse(raw);
+        pageWeek=publisherStateWeek(data);
+        // Actual publisher schema: lastOptions.week is the new Tuesday
+        // theme, not proof the Friday scoring solutions or PNG are ready.
+        if(data?.lastOptions&&pageWeek===period.week&&
+           (data.dyesFresh!==true||data.easy100Fresh!==true||data.easy80Fresh!==true))
+          return {...result,status:"website-awaiting-current-solutions"};
+      }
     }
   }catch{}
   if(pageWeek===null){

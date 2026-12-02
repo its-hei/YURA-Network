@@ -37,3 +37,20 @@ test("Publisher public state is preferred to Javascript shell",async()=>{
  };
  assert.equal((await fetchPublisherFashion(now,undefined,get)).status,"website-old-week");
 });
+
+test("Actual publisher state: new Tuesday week but previous Friday solutions must not publish",async()=>{
+ const get=async url=>{
+   if(String(url).endsWith("/api/report-state"))return new Response(JSON.stringify({
+     lastOptions:{week:"462",reportTitle:"Freezing Rituals"},dyesFresh:false,easy100Fresh:false,easy80Fresh:false
+   }));
+   throw Error("Must not fetch old PNG while the publisher marks scoring data stale");
+ };
+ assert.equal((await fetchPublisherFashion(now,undefined,get)).status,"website-awaiting-current-solutions");
+ assert.equal(publisherStateWeek({lastOptions:{week:"462"},easy100Fresh:false}),462);
+});
+test("Actual publisher state: fresh solutions plus verified current PNG",async()=>{
+ const get=async url=>String(url).endsWith("/api/report-state")?new Response(JSON.stringify({
+   lastOptions:{week:"462"},dyesFresh:true,easy100Fresh:true,easy80Fresh:true
+ })):new Response(png(462),{headers:{"content-type":"image/png","last-modified":new Date(now).toUTCString()}});
+ assert.equal((await fetchPublisherFashion(now,undefined,get)).status,"website-verified");
+});
