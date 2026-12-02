@@ -212,7 +212,7 @@ async function chooseFashionFallback(env:NewsEnv,cfg:NewsConfig,at=Date.now(),ma
   // Do not label an unconfirmed file as the current week's accepted report.
   if(r.hash&&r.status==="website-verified")
     await writeMeta(env,key,JSON.stringify({week:r.week,hash:r.hash}));
-  else if(r.hash&&(!previous||previous.week!==period.week))
+  else if(r.hash&&["website-old-image-week","website-image-outdated","website-unchanged-old-image"].includes(r.status)&&(!previous||previous.week!==period.week))
     await writeMeta(env,key,JSON.stringify({week:period.week-1,hash:r.hash}));
   const candidate:SourceItem|undefined=r.blob?{source:"fashion-website",id:"website-fashion-week-"+r.week,
     title:"Fashion Report • Week "+r.week,url:FASHION_HOME,date:at,image:FASHION_PNG}:undefined;

@@ -51,3 +51,21 @@ try:
     print("FASHION SITE week text:",re.findall(r'\bWeek\s*#?\s*\d{3,4}\b',html,re.I)[:15])
 except Exception as exc:
     print("FASHION SITE diagnostic:",type(exc).__name__)
+
+# Determine how the public page binds its weekly data and current image.
+try:
+    from urllib.parse import urljoin, urlsplit
+    sources=[("inline",html)]
+    for src in re.findall(r'<script[^>]+src=["\']([^"\']+)',html,re.I):
+        url=urljoin("https://fashionreportxiv.com/",src)
+        if urlsplit(url).hostname!="fashionreportxiv.com": continue
+        with urlopen(Request(url,headers={"User-Agent":"YURA-Cloud-FFXIV-News-Smoke/1.1"}),timeout=8) as resp:
+            sources.append((url,resp.read(500000).decode("utf-8","ignore")))
+    for name,source in sources:
+        snippets=[]
+        for m in re.finditer(r'fetch\s*\(|axios\.|XMLHttpRequest|hint\.png|weekNumber|currentWeek|reportVersion|week-number|/api/',source,re.I):
+            snippet=re.sub(r'\s+',' ',source[max(0,m.start()-55):m.end()+150])
+            if snippet not in snippets: snippets.append(snippet)
+        print("FASHION PUBLIC DATA",name, json.dumps(snippets[:24])[:5500])
+except Exception as exc:
+    print("FASHION PUBLIC DATA diagnostic:",type(exc).__name__)
