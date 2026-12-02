@@ -114,7 +114,7 @@ jobs:
       - name: Verify forwarded XIVLauncher/Dalamud status interpretation
         run: node --experimental-strip-types --test cloud/yura-cloud/tests/ffxiv-dalamud-status.test.mjs
       - name: Verify readable FFXIV cards and native Fashion image attachments
-        run: node --experimental-strip-types --test cloud/yura-cloud/tests/ffxiv-dashboard.test.mjs cloud/yura-cloud/tests/ffxiv-shared-board.test.mjs
+        run: node --experimental-strip-types --test cloud/yura-cloud/tests/ffxiv-dashboard.test.mjs cloud/yura-cloud/tests/ffxiv-shared-board.test.mjs cloud/yura-cloud/tests/ffxiv-fashion-website.test.mjs
 
       - name: Verify FC Linkshell requires XIV plus FC (permissions and membership)
         run: node --experimental-strip-types --test cloud/yura-cloud/tests/discord-fc-linkshell.test.mjs

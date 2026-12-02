@@ -3,6 +3,7 @@
 // thread before the main message is edited. No daily no-news posts.
 import type {LiveEvent} from "./ffxiv-events";
 import {discordFfxivRequest} from "./ffxiv-discord-api.ts";
+import {isCurrentFashion,reportWeek} from "./ffxiv-fashion-website.ts";
 import {mergeDalamudStatus,normalizeDalamudStatus,type DalamudOfficialStatus} from "./ffxiv-dalamud-status.ts";
 
 interface Env {DB:D1Database; DISCORD_BOT_TOKEN?:string}
@@ -1256,7 +1257,7 @@ function sharedMatches(message:any,expected:any[],fashion:Current|null){
     (!e.image||!!actual[i]?.image))&&
     (!fashion?.image||(message.attachments||[]).some((a:any)=>/^fashion-report\./.test(String(a.filename))));
 }
-async function publishShared(env:Env,cfg:BoardConfig,p:SharedBoard,sections:SharedBoard["sections"],existing:any){
+async function publishShared(env:Env,cfg:BoardConfig,p:SharedBoard,sections:SharedBoard["sections"],existing:any,verifiedFashion?:Blob){
   const embeds=renderSharedFfxivEmbeds(sections),fashion=sections.fashion;
   const payload:DiscordCardPayload={content:"",embeds,allowed_mentions:NO_PINGS,attachments:[]};
   const oldAttachment=(existing?.attachments||[]).find((a:any)=>/^fashion-report\./.test(String(a.filename)));
@@ -1269,7 +1270,8 @@ async function publishShared(env:Env,cfg:BoardConfig,p:SharedBoard,sections:Shar
       response=await api(env,sharedPath(cfg,p),"PATCH",payload);
     }else{
       // Do not discard the prior board if an infographic cannot be copied.
-      const image=await fashionAttachment(env,fashion.image,fashion.expires,fashion.imageProxy,fashion.id);
+      const image=verifiedFashion&&fashion.id.startsWith("website-fashion-week-")?{blob:verifiedFashion,filename:"fashion-report.png"}:
+        await fashionAttachment(env,fashion.image,fashion.expires,fashion.imageProxy,fashion.id);
       embeds[1].image={url:"attachment://"+image.filename};
       payload.attachments=[{id:0,filename:image.filename,description:"Fashion Report"}];
       const data=new FormData();data.append("payload_json",JSON.stringify(payload));data.append("files[0]",image.blob,image.filename);
@@ -1323,7 +1325,14 @@ async function archiveShared(env:Env,cfg:BoardConfig,p:SharedBoard,cat:Category,
   await openSharedHistory(env,p);
   // Archive only the changed section. Fashion uses its original native image pipeline.
   const before=warnings.length;
-  const ok=await deliverCard(env,"channels/"+p.thread+"/messages","POST",cat,old,warnings,undefined,true);
+  let archived=old;
+  if(cat==="fashion"&&old.image){
+    const live=await api(env,sharedPath(cfg,p));
+    const a=(live.attachments||[]).find((x:any)=>/^fashion-report\./.test(String(x.filename)));
+    if(a?.url)archived={...old,image:String(a.url),imageProxy:String(a.proxy_url||"")};
+    else if(old.id.startsWith("website-fashion-week-"))throw Error("Cannot archive website Fashion without its saved native image");
+  }
+  const ok=await deliverCard(env,"channels/"+p.thread+"/messages","POST",cat,archived,warnings,undefined,true);
   if(!ok||warnings.length!==before)throw Error("History not fully archived: "+cat);
   await putMeta(env,key,"1");
 }
@@ -1418,7 +1427,7 @@ function sameSharedSection(cat:Category,a:Current|null,b:Current|null){
   }
   return !changed(a,b)&&a?.title===b?.title&&a?.end===b?.end&&a?.expires===b?.expires;
 }
-async function applyShared(env:Env,cfg:BoardConfig,p:SharedBoard,next:SharedBoard["sections"],verify=false){
+async function applyShared(env:Env,cfg:BoardConfig,p:SharedBoard,next:SharedBoard["sections"],verify=false,verifiedFashion?:Blob){
   const errors:string[]=[],changes=ORDER.filter(cat=>!sameSharedSection(cat,p.sections[cat],next[cat]));
   if(!p.ready||changes.length||verify){
     const live=await api(env,sharedPath(cfg,p));
@@ -1428,7 +1437,7 @@ async function applyShared(env:Env,cfg:BoardConfig,p:SharedBoard,next:SharedBoar
       const retired=cat==="event"?eventItems(old).filter(e=>!eventItems(fresh).some(f=>f.id===e.id)):
         cat==="dalamud"?(old.dalamudStatus&&fresh?.dalamudStatus&&
           (old.dalamudStatus.state!==fresh.dalamudStatus.state||old.dalamudStatus.servers!==fresh.dalamudStatus.servers||old.dalamudStatus.patch!==fresh.dalamudStatus.patch)?[old]:[]):
-        old.id!==fresh?.id?[old]:[];
+        old.id!==fresh?.id&&!(cat==="fashion"&&fresh&&reportWeek(old.id)!==null&&reportWeek(old.id)===reportWeek(fresh.id))?[old]:[];
       for(const entry of retired)await archiveShared(env,cfg,p,cat,entry,errors);
     }
     // A native Fashion attachment on an old separate post is copied before
@@ -1439,24 +1448,28 @@ async function applyShared(env:Env,cfg:BoardConfig,p:SharedBoard,next:SharedBoar
       if(a?.url)next.fashion={...next.fashion,image:String(a.url),imageProxy:String(a.proxy_url||"")};
     }
     const desired=renderSharedFfxivEmbeds(next);
-    if(!sharedMatches(live,desired,next.fashion))await publishShared(env,cfg,p,next,live);
+    if(!sharedMatches(live,desired,next.fashion)||p.sections.fashion?.id!==next.fashion?.id)await publishShared(env,cfg,p,next,live,verifiedFashion);
     if(p.sections.fashion&&!next.fashion)p.retiredFashion=p.sections.fashion.id;
     p.sections=next;p.ready=true;await saveShared(env,cfg,p);
   }
   if(!p.cleaned)await finishSharedMigration(env,cfg,p,errors);
   return {updated:changes.length,changes,errors};
 }
-export async function updateSharedFfxiv(env:Env,cfg:BoardConfig,src:Sources,verify=false){
+export async function updateSharedFfxiv(env:Env,cfg:BoardConfig,src:Sources,verify=false,verifiedFashion?:Blob){
   return withSharedLease(env,cfg,async()=>{
     const p=await initializeShared(env,cfg),at=Date.now(),next={...p.sections};
     if(cfg.events)next.event=activeEventSet(src.events||[],next.event,at);
     else next.event=null;
     if(cfg.fashion){
       const old=next.fashion,live=src.fashion;
-      if(live&&live.id!==p.retiredFashion){
+      if(live&&live.id!==p.retiredFashion&&isCurrentFashion(live,at)){
         if(old?.id===live.id)next.fashion=old.expires&&old.expires<=at?null:{...old,image:live.image||old.image,imageProxy:live.imageProxy||old.imageProxy};
-        else next.fashion=toCurrent("fashion",live,at);
-      }else if(old?.expires&&old.expires<=at)next.fashion=null;
+        else if(isCurrentFashion(old,at)&&reportWeek(old!.id)!==null&&reportWeek(old!.id)===reportWeek(live.id)){
+          // Already displayed a verified guide for this week. Keep the native
+          // file rather than reposting a duplicate when Discord catches up.
+          next.fashion=old;
+        }else next.fashion=toCurrent("fashion",live,at);
+      }else if(old&&!isCurrentFashion(old,at))next.fashion=null;
     }else next.fashion=null;
     if(cfg.lodestone&&src.patch){
       const fresh=toCurrent("patch",src.patch,at);
@@ -1464,7 +1477,7 @@ export async function updateSharedFfxiv(env:Env,cfg:BoardConfig,src:Sources,veri
     }
     // Stable distribution version is not an availability signal.
     if(cfg.dalamud&&!next.dalamud&&src.dalamud)next.dalamud=toCurrent("dalamud",src.dalamud,at);
-    return applyShared(env,cfg,p,next,verify);
+    return applyShared(env,cfg,p,next,verify,verifiedFashion);
   });
 }
 export async function refreshSharedDalamud(env:Env,cfg:BoardConfig,status:DalamudOfficialStatus|null,verify=false){
@@ -1495,4 +1508,11 @@ export async function verifySharedFashion(env:Env,cfg:BoardConfig){
   const live=await api(env,sharedPath(cfg,p));
   const attachment=(live.attachments||[]).find((a:any)=>/^fashion-report\./.test(String(a.filename)));
   return {attached:!!attachment,reason:attachment?"Grafika zapisana w wiadomości FFXIV":"Brak natywnej grafiki",messageId:p.anchor};
+}
+
+export async function hasCurrentSharedFashion(env:Env,cfg:BoardConfig,at=Date.now()){
+  const p=await loadShared(env,cfg);
+  if(p)return p.ready&&isCurrentFashion(p.sections.fashion,at);
+  const legacy=await loadPost(env,cfg,"fashion");
+  return false; // legacy anchor still needs migration and verification
 }

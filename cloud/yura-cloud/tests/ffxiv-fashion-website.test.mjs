@@ -1,0 +1,29 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {fashionPeriod,isCurrentFashion,publisherPageWeek,imageMetadataWeek,fetchPublisherFashion} from "../src/ffxiv-fashion-website.ts";
+const now=Date.UTC(2026,11,2,12),period=fashionPeriod(now);
+function png(week){
+ const buf=new Uint8Array(24000);buf.set([137,80,78,71,13,10,26,10]);
+ const data=new TextEncoder().encode("Description\0Fashion Report - Week "+week);
+ const view=new DataView(buf.buffer);view.setUint32(8,data.length);buf.set(new TextEncoder().encode("tEXt"),12);buf.set(data,16);return buf;
+}
+function fake(page,week,modified){
+ return async url=>String(url).endsWith("hint.png")?new Response(png(week),{headers:{"content-type":"image/png","last-modified":modified}}):new Response(page);
+}
+test("Tuesday UTC boundary rejects older Discord and website reports",()=>{
+ assert.equal(period.week,462);assert.equal(period.end,Date.UTC(2026,11,8,8));
+ assert.equal(isCurrentFashion({id:"discord-fashion-week-461",date:now},now),false);
+ assert.equal(isCurrentFashion({id:"discord-fashion-week-462",date:now},now),true);
+ assert.equal(publisherPageWeek("<select><option>Week 461</option></select><h2>Week 462</h2>"),462);
+ assert.equal(imageMetadataWeek(png(461)),461);
+});
+test("Website accepts current verified image but rejects stale weeks and repeat hashes",async()=>{
+ const good=await fetchPublisherFashion(now,undefined,fake("<h2>Week 462</h2>",462,new Date(now).toUTCString()));
+ assert.equal(good.status,"website-verified");assert.ok(good.blob);
+ const old=await fetchPublisherFashion(now,undefined,fake("<h2>Week 462</h2>",461,new Date(now).toUTCString()));
+ assert.equal(old.status,"website-old-image-week");assert.equal(old.blob,undefined);
+ const repeated=await fetchPublisherFashion(now,{week:461,hash:good.hash},fake("<h2>Week 462</h2>",462,new Date(now).toUTCString()));
+ assert.equal(repeated.status,"website-unchanged-old-image");
+ const noDate=await fetchPublisherFashion(now,undefined,fake("<h2>Week 461</h2>",462,new Date(now).toUTCString()));
+ assert.equal(noDate.status,"website-old-week");
+});

@@ -42,3 +42,12 @@ for name, url, kind in SOURCES:
 print(f"\nSOURCE SMOKE: {sum(results.values())}/{len(results)} responding as expected.")
 if not results["Dalamud stable"] or not results["Fashion Report weekly image"] or not (results["Lodestone News EU"] or results["Lodestone News NA fallback"]):
     raise SystemExit("One or more key source groups could not be verified (non-blocking CI step).")
+
+# Inspect only the publisher's public HTML, not authenticated data.
+try:
+    with urlopen(Request("https://fashionreportxiv.com/",headers={"User-Agent":"YURA-Cloud-FFXIV-News-Smoke/1.1"}),timeout=10) as resp:
+        html=resp.read(1500000).decode("utf-8","ignore")
+    print("FASHION SITE scripts:",re.findall(r'<script[^>]+src=["\']([^"\']+)',html,re.I)[:15])
+    print("FASHION SITE week text:",re.findall(r'\bWeek\s*#?\s*\d{3,4}\b',html,re.I)[:15])
+except Exception as exc:
+    print("FASHION SITE diagnostic:",type(exc).__name__)
