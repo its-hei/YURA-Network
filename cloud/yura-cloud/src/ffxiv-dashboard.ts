@@ -1202,3 +1202,297 @@ Promise<{expired:Category[];errors:string[]}> {
   }
   return {expired,errors};
 }
+
+
+/* Production v4: one anchor, one shared history, four ordered sections.
+ * Legacy functions above remain available for the migration and regression tests.
+ */
+type SharedBoard={anchor:string;thread:string;sections:Record<Category,Current|null>;
+  retiredFashion?:string;legacy:Partial<Record<Category,Post>>;ready:boolean;cleaned?:boolean};
+const sharedKey=(cfg:BoardConfig)=>"ffxiv_board_v4_"+cfg.guildId+"_"+cfg.channelId;
+const sharedPath=(cfg:BoardConfig,p:SharedBoard)=>"channels/"+cfg.channelId+"/messages/"+p.anchor;
+async function loadShared(env:Env,cfg:BoardConfig):Promise<SharedBoard|null>{
+  const raw=await getMeta(env,sharedKey(cfg));
+  if(!raw)return null;
+  const p=JSON.parse(raw);
+  if(!ID.test(p.anchor)||!ID.test(p.thread)||!p.sections)throw Error("Invalid shared FFXIV board");
+  return p;
+}
+async function saveShared(env:Env,cfg:BoardConfig,p:SharedBoard){
+  await putMeta(env,sharedKey(cfg),JSON.stringify(p));
+}
+// Global lease avoids cron and manual refresh overwriting one another across isolates.
+async function withSharedLease<T>(env:Env,cfg:BoardConfig,work:()=>Promise<T>):Promise<T>{
+  const key=sharedKey(cfg)+"_lease",now=Date.now(),until=String(now+180000);
+  const claim=await env.DB.prepare("INSERT INTO meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE CAST(meta.value AS INTEGER)<=?3").bind(key,until,now).run();
+  if(!claim.meta.changes)throw Error("FFXIV board refresh already running");
+  try{return await work();}
+  finally{await env.DB.prepare("DELETE FROM meta WHERE key=?1 AND value=?2").bind(key,until).run();}
+}
+const emptyTitles:Record<Category,string>={event:"FFXIV • Eventy",fashion:"Fashion Report",patch:"Patch Notes",dalamud:"Dalamud • status pluginów"};
+const emptyDescriptions:Record<Category,string>={event:"Brak potwierdzonego trwającego eventu.",fashion:"Oczekujemy na następny Fashion Report.",patch:"Czekamy na oficjalne patch notes.",dalamud:"**Serwery:** ⚪ Niepotwierdzone\n**Pluginy:** ⚪ Niepotwierdzone"};
+export function renderSharedFfxivEmbeds(sections:Record<Category,Current|null>):any[]{
+  return ORDER.map(cat=>{
+    const current=sections[cat];
+    if(!current)return {title:emptyTitles[cat],description:emptyDescriptions[cat],
+      color:FFXIV_CARD_PALETTE[cat].color};
+    // Exactly four embeds even when multiple events are active. Keep the lead
+    // official image and list the remaining events with links in that section.
+    const lead=cat==="event"?eventItems(current)[0]:current;
+    const embed=embedsFor(cat,lead)[0] as any;
+    if(cat==="event"){
+      const more=eventItems(current).slice(1).map(item=>
+        "• ["+safe(item.title,100).replace(/[\[\]()*]/g,"")+"]("+item.url+") • do "+eventEndPoland(item.end));
+      if(more.length)embed.description=(embed.description+"\n\n"+more.join("\n")).slice(0,3200);
+    }
+    return embed;
+  });
+}
+function sharedMatches(message:any,expected:any[],fashion:Current|null){
+  const actual=Array.isArray(message?.embeds)?message.embeds:[];
+  return message?.content===""&&actual.length===4&&expected.every((e,i)=>
+    actual[i]?.title===e.title&&String(actual[i]?.description??"")===String(e.description??"")&&
+    String(actual[i]?.url??"")===String(e.url??"")&&Number(actual[i]?.color)===Number(e.color)&&
+    (!e.image||!!actual[i]?.image))&&
+    (!fashion?.image||(message.attachments||[]).some((a:any)=>/^fashion-report\./.test(String(a.filename))));
+}
+async function publishShared(env:Env,cfg:BoardConfig,p:SharedBoard,sections:SharedBoard["sections"],existing:any){
+  const embeds=renderSharedFfxivEmbeds(sections),fashion=sections.fashion;
+  const payload:DiscordCardPayload={content:"",embeds,allowed_mentions:NO_PINGS,attachments:[]};
+  const oldAttachment=(existing?.attachments||[]).find((a:any)=>/^fashion-report\./.test(String(a.filename)));
+  const sameFashion=p.sections.fashion?.id===fashion?.id;
+  let response:any;
+  if(fashion?.image){
+    if(oldAttachment&&sameFashion){
+      payload.attachments=[{id:String(oldAttachment.id),filename:String(oldAttachment.filename)}];
+      embeds[1].image={url:"attachment://"+oldAttachment.filename};
+      response=await api(env,sharedPath(cfg,p),"PATCH",payload);
+    }else{
+      // Do not discard the prior board if an infographic cannot be copied.
+      const image=await fashionAttachment(env,fashion.image,fashion.expires,fashion.imageProxy,fashion.id);
+      embeds[1].image={url:"attachment://"+image.filename};
+      payload.attachments=[{id:0,filename:image.filename,description:"Fashion Report"}];
+      const data=new FormData();data.append("payload_json",JSON.stringify(payload));data.append("files[0]",image.blob,image.filename);
+      response=await api(env,sharedPath(cfg,p),"PATCH",data);
+    }
+  }else response=await api(env,sharedPath(cfg,p),"PATCH",payload);
+  if(!sharedMatches(response,embeds,fashion)){
+    response=await api(env,sharedPath(cfg,p));
+    if(!sharedMatches(response,embeds,fashion))throw Error("Discord did not confirm all four FFXIV embeds");
+  }
+}
+async function initializeShared(env:Env,cfg:BoardConfig):Promise<SharedBoard>{
+  const existing=await loadShared(env,cfg);if(existing)return existing;
+  const legacy:SharedBoard["legacy"]={};
+  for(const cat of ORDER){const post=await loadPost(env,cfg,cat);if(post)legacy[cat]=post;}
+  const self=await api(env,"users/@me");
+  let anchor=legacy.event?.anchor||"",thread=legacy.event?.thread||"";
+  if(anchor){
+    const live=await api(env,"channels/"+cfg.channelId+"/messages/"+anchor);
+    if(live?.author?.id!==self.id)throw Error("Existing event anchor is not owned by YURA");
+  }else{
+    const created=await api(env,"channels/"+cfg.channelId+"/messages","POST",{
+      content:"",embeds:renderSharedFfxivEmbeds({event:null,fashion:null,patch:null,dalamud:null}),
+      allowed_mentions:NO_PINGS,nonce:cfg.channelId,enforce_nonce:true});
+    anchor=String(created?.id??"");
+  }
+  if(!ID.test(anchor))throw Error("Shared FFXIV anchor missing");
+  if(!ID.test(thread)){
+    try{const t=await api(env,"channels/"+anchor);if(String(t.parent_id)===cfg.channelId)thread=String(t.id);}catch{}
+    if(!ID.test(thread)){
+      const created=await api(env,"channels/"+cfg.channelId+"/messages/"+anchor+"/threads","POST",{name:"📁 FFXIV — historia",auto_archive_duration:1440});
+      thread=String(created?.id??"");
+    }
+  }
+  if(!ID.test(thread))throw Error("Shared history thread missing");
+  const p:SharedBoard={anchor,thread,sections:{event:legacy.event?.current??null,
+    fashion:legacy.fashion?.current??null,patch:legacy.patch?.current??null,dalamud:legacy.dalamud?.current??null},
+    retiredFashion:legacy.fashion?.retiredId,legacy,ready:false};
+  await saveShared(env,cfg,p);return p;
+}
+async function openSharedHistory(env:Env,p:SharedBoard){
+  const t=await api(env,"channels/"+p.thread);
+  if(t.thread_metadata?.locked)throw Error("Shared history is locked");
+  if(t.name!=="📁 FFXIV — historia"||t.thread_metadata?.archived)
+    await api(env,"channels/"+p.thread,"PATCH",{name:"📁 FFXIV — historia",archived:false});
+}
+async function archiveShared(env:Env,cfg:BoardConfig,p:SharedBoard,cat:Category,old:Current,warnings:string[]){
+  const identity=cat==="dalamud"?old.dalamudStatus?.messageId||old.id:old.id;
+  const key=sharedKey(cfg)+"_archived_"+cat+"_"+encodeURIComponent(identity).slice(0,250);
+  if(await getMeta(env,key)==="1")return;
+  await openSharedHistory(env,p);
+  // Archive only the changed section. Fashion uses its original native image pipeline.
+  const before=warnings.length;
+  const ok=await deliverCard(env,"channels/"+p.thread+"/messages","POST",cat,old,warnings,undefined,true);
+  if(!ok||warnings.length!==before)throw Error("History not fully archived: "+cat);
+  await putMeta(env,key,"1");
+}
+async function copyLegacyHistory(env:Env,cfg:BoardConfig,p:SharedBoard,cat:Category,post:Post,self:string){
+  if(post.thread===p.thread)return;
+  const key=sharedKey(cfg)+"_history_"+post.thread;
+  if(await getMeta(env,key)==="1")return;
+  // Copy each existing entry, preserving author attribution, time, embeds and
+  // native files. Keep the old source thread if any entry cannot be copied.
+  let thread:any;
+  try{thread=await api(env,"channels/"+post.thread);}
+  catch(e:any){if(/HTTP 404\b/.test(String(e?.message||e)))return;throw e;}
+  if(String(thread.parent_id)!==cfg.channelId)throw Error("Legacy thread outside status channel");
+  const all:any[]=[];let before="";
+  for(let page=0;page<6;page++){
+    const items=await api(env,"channels/"+post.thread+"/messages?limit=100"+(before?"&before="+before:""));
+    if(!Array.isArray(items))throw Error("Cannot read legacy history");
+    all.push(...items);
+    if(items.length<100)break;
+    if(page===5)throw Error("Legacy history exceeds migration safety limit");
+    before=String(items[items.length-1].id);
+  }
+  await openSharedHistory(env,p);
+  const seen=new Set<string>();
+  for(const m of all.reverse()){
+    if(m.type===21||m.id===post.anchor||!ID.test(String(m.id)))continue;
+    const copied=sharedKey(cfg)+"_copied_"+String(m.id);
+    if(await getMeta(env,copied)==="1")continue;
+    const originalEmbeds=Array.isArray(m.embeds)?m.embeds:[];
+    const payload:any={content:("📁 "+emptyTitles[cat]+" • <t:"+Math.floor(Date.parse(m.timestamp)/1000)+":f>\n"+
+      (m.author?.id===self?"":safe(m.author?.username,80)+": ")+String(m.content||"")).slice(0,1900),
+      embeds:originalEmbeds.slice(0,10).map((e:any)=>({
+        ...(e.title?{title:e.title}:{}),...(e.description?{description:e.description}:{}),
+        ...(e.url?{url:e.url}:{}),...(e.color?{color:e.color}:{}),...(e.footer?.text?{footer:{text:e.footer.text}}:{}),
+        ...(e.image?.url?{image:{url:publicFashionImageUrl(e.image.url)||e.image.url}}:{})
+      })),allowed_mentions:NO_PINGS,nonce:String(m.id),enforce_nonce:true,attachments:[]};
+    // Identical historical bot posts (previous Fashion duplicates) need only one copy.
+    const signature=JSON.stringify([m.content,originalEmbeds.map((e:any)=>[e.title,e.description,e.image?.url?.split("?")[0]])]);
+    if(m.author?.id===self&&seen.has(signature)){await putMeta(env,copied,"1");continue;}
+    if(m.author?.id===self)seen.add(signature);
+    const files=Array.isArray(m.attachments)?m.attachments:[];
+    let sent:any;
+    if(files.length){
+      const data=new FormData();
+      for(let i=0;i<files.length;i++){
+        const a=files[i],url=String(a.url||"");
+        const u=new URL(url);
+        if(u.protocol!=="https:"||!["cdn.discordapp.com","media.discordapp.net"].includes(u.hostname)||Number(a.size)>10*1024*1024)
+          throw Error("Legacy attachment requires manual preservation");
+        const res=await fetch(url,{redirect:"error"});
+        if(!res.ok)throw Error("Legacy attachment unavailable: "+res.status);
+        const blob=await res.blob();if(blob.size>10*1024*1024)throw Error("Legacy file too large");
+        const filename=String(a.filename||("file-"+i)).replace(/[^a-zA-Z0-9._-]/g,"_");
+        payload.attachments.push({id:i,filename});
+        for(const e of payload.embeds)if(e.image?.url&&e.image.url.split("?")[0]===url.split("?")[0])e.image={url:"attachment://"+filename};
+        data.append("files["+i+"]",blob,filename);
+      }
+      data.append("payload_json",JSON.stringify(payload));
+      sent=await api(env,"channels/"+p.thread+"/messages","POST",data);
+    }else sent=await api(env,"channels/"+p.thread+"/messages","POST",payload);
+    if(!ID.test(String(sent?.id??""))||(files.length&&(sent.attachments||[]).length<files.length))throw Error("History copy not verified");
+    await putMeta(env,copied,"1");
+  }
+  await putMeta(env,key,"1");
+}
+async function finishSharedMigration(env:Env,cfg:BoardConfig,p:SharedBoard,warnings:string[]){
+  if(p.cleaned)return;
+  await openSharedHistory(env,p);
+  const self=String((await api(env,"users/@me")).id);
+  for(const cat of ORDER){
+    const old=p.legacy[cat];if(!old||old.anchor===p.anchor)continue;
+    const done=sharedKey(cfg)+"_retired_"+old.anchor;
+    if(await getMeta(env,done)==="1")continue;
+    try{
+      await copyLegacyHistory(env,cfg,p,cat,old,self);
+      const live=await api(env,"channels/"+cfg.channelId+"/messages/"+old.anchor).catch((e:any)=>{
+        if(/HTTP 404\b/.test(String(e?.message||e)))return null;throw e;
+      });
+      if(live){
+        if(live.author?.id!==self)throw Error("Old anchor not owned by YURA");
+        await api(env,"channels/"+cfg.channelId+"/messages/"+old.anchor,"DELETE");
+      }
+      await putMeta(env,done,"1");
+    }catch(e:any){warnings.push(cat+" history migration: "+String(e?.message||e).slice(0,140));}
+  }
+  if(!warnings.length){p.cleaned=true;await saveShared(env,cfg,p);}
+}
+function sameSharedSection(cat:Category,a:Current|null,b:Current|null){
+  if(cat==="dalamud"){
+    const x=a?.dalamudStatus,y=b?.dalamudStatus;
+    return (!!a===!!b)&&x?.state===y?.state&&x?.servers===y?.servers&&x?.patch===y?.patch&&x?.messageId===y?.messageId;
+  }
+  return !changed(a,b)&&a?.title===b?.title&&a?.end===b?.end&&a?.expires===b?.expires;
+}
+async function applyShared(env:Env,cfg:BoardConfig,p:SharedBoard,next:SharedBoard["sections"],verify=false){
+  const errors:string[]=[],changes=ORDER.filter(cat=>!sameSharedSection(cat,p.sections[cat],next[cat]));
+  if(!p.ready||changes.length||verify){
+    const live=await api(env,sharedPath(cfg,p));
+    // Archive only meaningful historical changes, not formatting or same-week art.
+    for(const cat of changes){
+      const old=p.sections[cat],fresh=next[cat];if(!old)continue;
+      const retired=cat==="event"?eventItems(old).filter(e=>!eventItems(fresh).some(f=>f.id===e.id)):
+        cat==="dalamud"?(old.dalamudStatus&&fresh?.dalamudStatus&&
+          (old.dalamudStatus.state!==fresh.dalamudStatus.state||old.dalamudStatus.servers!==fresh.dalamudStatus.servers||old.dalamudStatus.patch!==fresh.dalamudStatus.patch)?[old]:[]):
+        old.id!==fresh?.id?[old]:[];
+      for(const entry of retired)await archiveShared(env,cfg,p,cat,entry,errors);
+    }
+    // A native Fashion attachment on an old separate post is copied before
+    // retiring that post. Refresh the signed URL from the actual old message.
+    if(!p.ready&&next.fashion?.image&&p.legacy.fashion&&p.legacy.fashion.current?.id===next.fashion.id){
+      const old=await api(env,"channels/"+cfg.channelId+"/messages/"+p.legacy.fashion.anchor);
+      const a=(old.attachments||[]).find((x:any)=>/^fashion-report\./.test(String(x.filename)));
+      if(a?.url)next.fashion={...next.fashion,image:String(a.url),imageProxy:String(a.proxy_url||"")};
+    }
+    const desired=renderSharedFfxivEmbeds(next);
+    if(!sharedMatches(live,desired,next.fashion))await publishShared(env,cfg,p,next,live);
+    if(p.sections.fashion&&!next.fashion)p.retiredFashion=p.sections.fashion.id;
+    p.sections=next;p.ready=true;await saveShared(env,cfg,p);
+  }
+  if(!p.cleaned)await finishSharedMigration(env,cfg,p,errors);
+  return {updated:changes.length,changes,errors};
+}
+export async function updateSharedFfxiv(env:Env,cfg:BoardConfig,src:Sources,verify=false){
+  return withSharedLease(env,cfg,async()=>{
+    const p=await initializeShared(env,cfg),at=Date.now(),next={...p.sections};
+    if(cfg.events)next.event=activeEventSet(src.events||[],next.event,at);
+    else next.event=null;
+    if(cfg.fashion){
+      const old=next.fashion,live=src.fashion;
+      if(live&&live.id!==p.retiredFashion){
+        if(old?.id===live.id)next.fashion=old.expires&&old.expires<=at?null:{...old,image:live.image||old.image,imageProxy:live.imageProxy||old.imageProxy};
+        else next.fashion=toCurrent("fashion",live,at);
+      }else if(old?.expires&&old.expires<=at)next.fashion=null;
+    }else next.fashion=null;
+    if(cfg.lodestone&&src.patch){
+      const fresh=toCurrent("patch",src.patch,at);
+      next.patch=fresh&&next.patch?.id===fresh.id?{...next.patch,...fresh,image:fresh.image||next.patch.image}:fresh;
+    }
+    // Stable distribution version is not an availability signal.
+    if(cfg.dalamud&&!next.dalamud&&src.dalamud)next.dalamud=toCurrent("dalamud",src.dalamud,at);
+    return applyShared(env,cfg,p,next,verify);
+  });
+}
+export async function refreshSharedDalamud(env:Env,cfg:BoardConfig,status:DalamudOfficialStatus|null,verify=false){
+  try{return await withSharedLease(env,cfg,async()=>{
+    const p=await initializeShared(env,cfg),next={...p.sections};
+    const old=next.dalamud;
+    if(status){
+      const chosen=mergeDalamudStatus(old?.dalamudStatus,status);
+      next.dalamud={...(old||{id:"official-dalamud",title:"Dalamud",url:"https://dalamud.dev/faq/updates/"}),
+        dalamudStatus:chosen,dalamudStatusFresh:true};
+    }
+    const r=await applyShared(env,cfg,p,next,verify);
+    return {checked:1,updated:r.updated,verified:1,errors:r.errors};
+  });}catch(e:any){return {checked:0,updated:0,verified:0,errors:[String(e?.message||e)]};}
+}
+export async function expireSharedFfxiv(env:Env,cfg:BoardConfig,at=Date.now()){
+  try{return await withSharedLease(env,cfg,async()=>{
+    const p=await initializeShared(env,cfg),next={...p.sections};
+    next.event=activeEventSet([],next.event,at);
+    if(next.fashion?.expires&&next.fashion.expires<=at)next.fashion=null;
+    const r=await applyShared(env,cfg,p,next);
+    return {expired:r.changes,errors:r.errors};
+  });}catch(e:any){return {expired:[],errors:[String(e?.message||e)]};}
+}
+export async function verifySharedFashion(env:Env,cfg:BoardConfig){
+  const p=await loadShared(env,cfg);
+  if(!p?.sections.fashion?.image)return {attached:false,reason:"Brak bieżącego Fashion Reportu w Cloud"};
+  const live=await api(env,sharedPath(cfg,p));
+  const attachment=(live.attachments||[]).find((a:any)=>/^fashion-report\./.test(String(a.filename)));
+  return {attached:!!attachment,reason:attachment?"Grafika zapisana w wiadomości FFXIV":"Brak natywnej grafiki",messageId:p.anchor};
+}

@@ -1,10 +1,10 @@
 // One compact, server-side FFXIV news job. Runs without Desktop or Discord Gateway.
 import {discoverLiveEvents, type LiveEvent} from "./ffxiv-events";
 import {discordFfxivRequest} from "./ffxiv-discord-api";
-import {updateFourPosts, expireFourPosts, verifyFashionReportImage, refreshFfxivCardPalette, refreshFfxivEventCompact, refreshFfxivPatchEmbedOnly, refreshFfxivPatchBanner, refreshFfxivDalamudInfo, refreshFfxivDalamudStatus, type SourceItem} from "./ffxiv-dashboard";
+import {updateSharedFfxiv, expireSharedFfxiv, verifySharedFashion, refreshSharedDalamud, type SourceItem} from "./ffxiv-dashboard";
 import {pollFollowedFashion, acknowledgeFashionPoll, type FashionPoll} from "./ffxiv-fashion-follow";
 import {extractOfficialPatchHero} from "./ffxiv-patch-hero.ts";
-import {pollFollowedDalamud,confirmedPatch758Announcement} from "./ffxiv-dalamud-status.ts";
+import {pollFollowedDalamud} from "./ffxiv-dalamud-status.ts";
 // Twitch broadcaster/Admin authentication is performed by the main Worker router.
 interface NewsEnv {
   DB: D1Database;
@@ -275,15 +275,15 @@ export async function checkFfxivNews(env: NewsEnv, force = false, repairFashion 
         errors.push("fashion-follow: "+fashionDiagnostic.error);
       }
     }
-    const result=await updateFourPosts(env,{
+    const result=await updateSharedFfxiv(env,{
       guildId:cfg.guildId,channelId,
       fashion:cfg.fashion,events:cfg.events,dalamud:cfg.dalamud,lodestone:cfg.lodestone
-    },sources);
+    },sources,force);
     errors.push(...result.errors);
     let fashionMedia:{attached:boolean;reason:string;messageId?:string}|null=null;
     if(repairFashion && cfg.fashion){
       try{
-        fashionMedia=await verifyFashionReportImage(env,{
+        fashionMedia=await verifySharedFashion(env,{
           guildId:cfg.guildId,channelId,
           fashion:cfg.fashion,events:cfg.events,
           dalamud:cfg.dalamud,lodestone:cfg.lodestone
@@ -347,7 +347,7 @@ export async function checkDalamudOfficialAnnouncements(env:NewsEnv,at=Date.now(
     const cursorKey="ffxiv_dalamud_cursor_v3_"+cfg.guildId+"_"+source;
     const cursor=await readMeta(env,cursorKey);
     const scan=await pollFollowedDalamud(env,cfg.guildId,source,at,manual?"":cursor);
-    const update=await refreshFfxivDalamudStatus(env,{
+    const update=await refreshSharedDalamud(env,{
       guildId:cfg.guildId,channelId:cfg.channelId,events:cfg.events,
       fashion:cfg.fashion,lodestone:cfg.lodestone,dalamud:cfg.dalamud
     },scan.status,manual);
@@ -370,248 +370,24 @@ export async function checkDalamudOfficialAnnouncements(env:NewsEnv,at=Date.now(
   }
 }
 export async function scheduleFfxivNews(env: NewsEnv, scheduledAt: Date) {
-  // One-time application of the user-confirmed KazWolfe announcement.
-  // Do not create a new message and never overwrite a newer forwarded post.
-  // The new v2 key refreshes the previously published "test" layout in-place.
-  const announcementKey="ffxiv_dalamud_patch_758_confirmed_v2_20261122";
-  const fixtureState=await readMeta(env,announcementKey);
-  if(fixtureState!=="done"&&(Number(fixtureState)||0)<4){
-    const cfg=await loadConfig(env);
-    if(cfg.enabled&&cfg.channelId&&cfg.dalamud){
-      await writeMeta(env,announcementKey,String((Number(fixtureState)||0)+1));
-      const result=await refreshFfxivDalamudStatus(env,{
-        guildId:cfg.guildId,channelId:cfg.channelId,
-        events:cfg.events,fashion:cfg.fashion,dalamud:cfg.dalamud,lodestone:cfg.lodestone
-      },confirmedPatch758Announcement());
-      await writeMeta(env,"ffxiv_dalamud_patch_758_confirmed_v2_result",
-        JSON.stringify(result).slice(0,1000));
-      if(result.checked===1&&result.verified===1&&!result.errors.length)
-        await writeMeta(env,announcementKey,"done");
-    }
-  }
-  // Channel Following delivers NEW official messages to this channel after
-  // the server subscribes. It cannot backfill pre-subscription announcements.
-  // The global cron already runs every minute. No new cron or persistent socket.
-  if(scheduledAt.getUTCMinutes()%15===0){
-    await checkDalamudOfficialAnnouncements(env,scheduledAt.getTime());
-  }
+  // A single shared board replaces all one-shot repairs for the old four anchors.
+  if(scheduledAt.getUTCMinutes()%15!==0)return;
   const t=warsawTime(scheduledAt);
-  const today=t.day;
-  // One-time compact Fashion text refresh. Edit the existing anchored
-  // message in place without sending another Discord post; preserve its
-  // current native infographic and its historical thread.
-  const compactResetKey="ffxiv_fashion_linked_embed_v10_20261121";
-  if((today==="2026-11-21" || today==="2026-11-22") && t.minute%5===1){
-    const value=await readMeta(env,compactResetKey);
-    const count=Number(value)||0;
-    if(value!=="done" && count<2){
-      await writeMeta(env,compactResetKey,String(count+1));
-      const check=await checkFfxivNews(env,true,false);
-      await writeMeta(env,"ffxiv_fashion_compact_reset_result",
-        JSON.stringify(check).slice(0,1200));
-      if(check.ok && !check.source_errors?.some(x=>
-        /fashion update:|fashion attachment:|HTTP 429/.test(String(x))))
-        await writeMeta(env,compactResetKey,"done");
-    }
-  }
-  // Consolidated one-time repair for the current Fashion Report. Previous
-  // v3-v6 repair jobs have been removed to avoid duplicate polls and Discord
-  // rate limits. The actual message is checked for a native attachment by
-  // Discord REST; only that verification marks this repair as complete.
-  const mediaRepairKey="ffxiv_fashion_verified_attachment_repair_v8";
-  if((today==="2026-11-21" || today==="2026-11-22") &&
-      t.minute%5===3) {
-    const state=await readMeta(env,mediaRepairKey);
-    const count=Number(state)||0;
-    if(state!=="done" && count<3) {
-      await writeMeta(env,mediaRepairKey,String(count+1));
-      const attempt=await checkFfxivNews(env,true,true);
-      await writeMeta(env,"ffxiv_fashion_verified_attachment_diagnostic",
-        JSON.stringify(attempt).slice(0,1800));
-      if(attempt.ok && attempt.fashion_media?.attached===true)
-        await writeMeta(env,mediaRepairKey,"done");
-    }
-  }
-  // In-place change of the green Dalamud card from a raw distribution
-  // version link to official explanatory pages; it keeps the same message,
-  // version and history. Cloud automatically retries up to four cron ticks.
-  const dalamudInfoKey="ffxiv_dalamud_information_v1_20261122";
-  const dalamudInfoState=await readMeta(env,dalamudInfoKey);
-  if(dalamudInfoState!=="done" && (Number(dalamudInfoState)||0)<4){
-    const cfg=await loadConfig(env);
-    if(cfg.enabled&&cfg.channelId&&cfg.dalamud){
-      await writeMeta(env,dalamudInfoKey,String((Number(dalamudInfoState)||0)+1));
-      try{
-        const status=await refreshFfxivDalamudInfo(env,{
-          guildId:cfg.guildId,channelId:cfg.channelId,
-          events:cfg.events,fashion:cfg.fashion,lodestone:cfg.lodestone,dalamud:cfg.dalamud
-        });
-        await writeMeta(env,"ffxiv_dalamud_information_v1_result",
-          JSON.stringify(status).slice(0,1100));
-        if(status.checked===1 && status.verified===1 && !status.errors.length)
-          await writeMeta(env,dalamudInfoKey,"done");
-      }catch(e:any){
-        await writeMeta(env,"ffxiv_dalamud_information_v1_result",
-          JSON.stringify({error:String(e?.message??e).slice(0,200)}));
-      }
-    }
-  }
-  // One-time migration for already-published Patch Notes: read its own
-  // Lodestone page, find the official hero and PATCH only the old message.
-  // No new news posts, no extra history messages, no repeated scanning.
-  const artKey="ffxiv_patch_hero_v1_20261122";
-  const artState=await readMeta(env,artKey);
-  if(artState!=="done" && (Number(artState)||0)<4){
-    const cfg=await loadConfig(env);
-    if(cfg.enabled&&cfg.channelId&&cfg.lodestone){
-      await writeMeta(env,artKey,String((Number(artState)||0)+1));
-      try{
-        const raw=await readMeta(env,"ffxiv_board_v3_"+cfg.guildId+"_"+cfg.channelId+"_patch");
-        const saved=JSON.parse(raw||"null");
-        const url=String(saved?.current?.url??"");
-        const hero=extractOfficialPatchHero(await fetchText(url),url);
-        if(!hero)throw new Error("Official patch hero not found in the Lodestone article");
-        const result=await refreshFfxivPatchBanner(env,{
-          guildId:cfg.guildId,channelId:cfg.channelId,
-          events:cfg.events,fashion:cfg.fashion,lodestone:cfg.lodestone,dalamud:cfg.dalamud
-        },hero);
-        await writeMeta(env,"ffxiv_patch_hero_v1_result",JSON.stringify(result).slice(0,1200));
-        if(result.checked===1&&result.verified===1&&!result.errors.length)
-          await writeMeta(env,artKey,"done");
-      }catch(e:any){
-        await writeMeta(env,"ffxiv_patch_hero_v1_result",
-          JSON.stringify({error:String(e?.message||e).slice(0,220)}));
-      }
-    }
-  }
-  // One-shot cosmetic Patch cleanup: the linked blue embed already
-  // contains the headline and official source. Remove duplicate bot text
-  // from the SAME anchored post; do not touch its history or other cards.
-  const patchCompactKey="ffxiv_patch_embed_only_v1_20261122";
-  const patchState=await readMeta(env,patchCompactKey);
-  if(patchState!=="done" && (Number(patchState)||0)<4){
-    const cfg=await loadConfig(env);
-    if(cfg.enabled && cfg.channelId && cfg.lodestone){
-      await writeMeta(env,patchCompactKey,String((Number(patchState)||0)+1));
-      try{
-        const result=await refreshFfxivPatchEmbedOnly(env,{
-          guildId:cfg.guildId,channelId:cfg.channelId,
-          events:cfg.events,fashion:cfg.fashion,
-          lodestone:cfg.lodestone,dalamud:cfg.dalamud
-        });
-        await writeMeta(env,"ffxiv_patch_embed_only_v1_result",
-          JSON.stringify(result).slice(0,1000));
-        if(result.checked===1 && result.verified===1 && !result.errors.length)
-          await writeMeta(env,patchCompactKey,"done");
-      }catch(e:any){
-        await writeMeta(env,"ffxiv_patch_embed_only_v1_result",
-          JSON.stringify({error:String(e?.message??e).slice(0,200)}));
-      }
-    }
-  }
-  // One-shot v14 reconciliation: fetch the current official event schedule
-  // immediately after deployment, not only at the next daily 10:00 check.
-  // Keep the existing EVENT message/thread, clear its duplicate headline,
-  // and render every verified active event as a separate native embed.
-  const allEventsKey="ffxiv_events_all_active_v14_20261122";
-  const allEventsState=await readMeta(env,allEventsKey);
-  if(allEventsState!=="done" && (Number(allEventsState)||0)<4){
-    const cfg=await loadConfig(env);
-    if(cfg.enabled&&cfg.channelId&&cfg.events){
-      await writeMeta(env,allEventsKey,String((Number(allEventsState)||0)+1));
-      try{
-        const scan=await checkFfxivNews(env,true,false);
-        const config={
-          guildId:cfg.guildId,channelId:cfg.channelId,
-          fashion:cfg.fashion,events:cfg.events,dalamud:cfg.dalamud,lodestone:cfg.lodestone
-        };
-        const live=await refreshFfxivEventCompact(env,config);
-        const sourceErrors=(scan.source_errors||[]).filter((x:string)=>
-          /^event:|^lodestone-topics:/.test(String(x)));
-        await writeMeta(env,"ffxiv_events_all_active_v14_result",JSON.stringify({
-          status:scan.status,event_source_errors:sourceErrors,verification:live
-        }).slice(0,1500));
-        if(scan.ok && sourceErrors.length===0 && live.checked===1 &&
-          live.verified===1 && live.errors.length===0)
-          await writeMeta(env,allEventsKey,"done");
-      }catch(e:any){
-        await writeMeta(env,"ffxiv_events_all_active_v14_result",JSON.stringify({
-          error:String(e?.message||e).slice(0,220)
-        }));
-      }
-    }
-  }
-  // Restore the Lodestone source preview below the short event headline,
-  // editing the existing message without creating new posts or threads.
-  const compactKey="ffxiv_event_rich_preview_v13_20261122";
-  const compactState=await readMeta(env,compactKey);
-  if(compactState!=="done"&&(Number(compactState)||0)<4){
-    const cfg=await loadConfig(env);
-    if(cfg.enabled&&cfg.channelId&&cfg.events){
-      await writeMeta(env,compactKey,String((Number(compactState)||0)+1));
-      const status=await refreshFfxivEventCompact(env,{
-        guildId:cfg.guildId,channelId:cfg.channelId,
-        fashion:cfg.fashion,events:cfg.events,dalamud:cfg.dalamud,lodestone:cfg.lodestone
-      });
-      await writeMeta(env,"ffxiv_event_compact_v12_result",JSON.stringify(status).slice(0,1300));
-      if(status.checked===1&&status.verified===1&&!status.errors.length)
-        await writeMeta(env,compactKey,"done");
-    }
-  }
-  // Apply the new coloured style to existing posts at the next :04 cron
-  // without re-fetching articles or creating any new Discord messages.
-  const paletteKey="ffxiv_card_palette_v11_embed_repair_20261122";
-  // The next cron tick retries this migration, at most four times, then stops.
-  {
-    const value=await readMeta(env,paletteKey),attempt=Number(value)||0;
-    if(value!=="done"&&attempt<4){
-      const cfg=await loadConfig(env);
-      if(cfg.enabled&&cfg.channelId){
-        await writeMeta(env,paletteKey,String(attempt+1));
-        try{
-          const status=await refreshFfxivCardPalette(env,{
-            guildId:cfg.guildId,channelId:cfg.channelId,
-            fashion:cfg.fashion,events:cfg.events,dalamud:cfg.dalamud,lodestone:cfg.lodestone
-          });
-          await writeMeta(env,"ffxiv_card_palette_v11_result",JSON.stringify(status).slice(0,1900));
-          if(status.checked===4&&status.verified===4&&!status.errors.length)
-            await writeMeta(env,paletteKey,"done");
-        }catch(e:any){
-          await writeMeta(env,"ffxiv_card_palette_v11_result",
-            JSON.stringify({error:String(e?.message||e).slice(0,200)}));
-        }
-      }
-    }
-  }
-  // In-memory D1 deadline check only, hourly, independent of the once-a-day
-  // source polling. It archives expired Event/Fashion cards without flooding.
-  if(scheduledAt.getUTCMinutes()===0 && t.hour!==10) {
-    const cfg=await loadConfig(env);
-    if(cfg.enabled && cfg.channelId) {
-      const ended=await expireFourPosts(env,{
-        guildId:cfg.guildId,channelId:cfg.channelId,
-        fashion:cfg.fashion,events:cfg.events,dalamud:cfg.dalamud,lodestone:cfg.lodestone
-      },scheduledAt.getTime());
-      if(ended.expired.length) await writeMeta(env,"ffxiv_news_last_post_utc",now());
-      if(ended.errors.length) await writeMeta(env,"ffxiv_news_last_error",ended.errors.join(" | ").slice(0,1200));
-    }
-  }
-  // Provision the four permanent posts once soon after deployment. This is
-  // not a recurring source poll. A failed provisioning may retry at :00/:15.
-  if(t.hour!==10 || t.minute!==0){
-    if(t.minute%15!==0)return;
-    if(await readMeta(env,"ffxiv_news_board_v3_bootstrapped")==="1")return;
+  const cfg=await loadConfig(env);
+  if(!cfg.enabled)return;
+  const bootKey="ffxiv_news_board_v4_bootstrapped_"+cfg.guildId+"_"+cfg.channelId;
+  if(await readMeta(env,bootKey)!=="1" || (t.hour===10&&t.minute===0&&await readMeta(env,"ffxiv_news_last_daily_day_v4")!==t.day)){
     const r=await checkFfxivNews(env);
-    if(r.ok && !r.source_errors?.length)
-      await writeMeta(env,"ffxiv_news_board_v3_bootstrapped","1");
-    return;
+    if(r.ok&&!r.source_errors?.length){
+      await writeMeta(env,bootKey,"1");
+      if(t.hour===10)await writeMeta(env,"ffxiv_news_last_daily_day_v4",t.day);
+    }
+  }else if(scheduledAt.getUTCMinutes()===0&&cfg.channelId){
+    const ended=await expireSharedFfxiv(env,cfg,scheduledAt.getTime());
+    if(ended.expired.length)await writeMeta(env,"ffxiv_news_last_post_utc",now());
+    if(ended.errors.length)await writeMeta(env,"ffxiv_news_last_error",ended.errors.join(" | ").slice(0,1200));
   }
-  if(await readMeta(env,"ffxiv_news_last_daily_day")===today)return;
-  const r=await checkFfxivNews(env);
-  if(r.ok){
-    await writeMeta(env,"ffxiv_news_last_daily_day",today);
-    await writeMeta(env,"ffxiv_news_board_v3_bootstrapped","1");
-  }
+  await checkDalamudOfficialAnnouncements(env,scheduledAt.getTime());
 }
 export async function ffxivNewsAdmin(req: Request,env:NewsEnv):Promise<Response> {
   const url=new URL(req.url);
@@ -624,7 +400,7 @@ export async function ffxivNewsAdmin(req: Request,env:NewsEnv):Promise<Response>
       fashion_source_diagnostic:await readMeta(env,"ffxiv_fashion_follow_last_diagnostic"),
       fashion_media_status:await readMeta(env,"ffxiv_fashion_media_status_v1"),
       dalamud_official_status:await readMeta(env,"ffxiv_dalamud_official_status_v1"),
-      daily_at:"10:00 Europe/Warsaw",layout:"4 editable posts with history threads"});
+      daily_at:"10:00 Europe/Warsaw",layout:"1 editable message, 4 embeds, 1 shared history"});
   }
   if(req.method==="PUT"){
     let x:any;
@@ -683,19 +459,6 @@ export async function ffxivNewsAdmin(req: Request,env:NewsEnv):Promise<Response>
     // recent messages already passed by an old parser/cursor.
     const dalamud=await checkDalamudOfficialAnnouncements(env,Date.now(),true);
     const result={...r,dalamud_official:dalamud};
-    if(x.action==="publish-latest"){
-      const cfg=await loadConfig(env);
-      if(cfg.enabled&&cfg.channelId){
-        const palette=await refreshFfxivCardPalette(env,{
-          guildId:cfg.guildId,channelId:cfg.channelId,
-          events:cfg.events,fashion:cfg.fashion,dalamud:cfg.dalamud,lodestone:cfg.lodestone
-        });
-        await writeMeta(env,"ffxiv_card_palette_v11_result",JSON.stringify(palette).slice(0,1900));
-        if(palette.checked===4&&palette.verified===4&&!palette.errors.length)
-          await writeMeta(env,"ffxiv_card_palette_v11_embed_repair_20261122","done");
-        return newsJson({...result,palette},r.ok?200:502);
-      }
-    }
     return newsJson(result,r.ok?200:502);
   }
   return newsJson({error:"Method not allowed"},405);
