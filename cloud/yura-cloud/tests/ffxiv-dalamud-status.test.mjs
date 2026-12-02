@@ -90,3 +90,18 @@ test("Confirmed KazWolfe 7.58 statement carries original date and internal prove
   assert.equal(result.status.eta,"");
   assert.equal(result.status.sourceKind,"discord-follow");
 });
+
+test("Hotfix: server status and enabled plugin status are independent",()=>{
+  const down=official("966666666666666661","Patch 7.58 Hotfix status - Servers down for maintenance",now-3000);
+  const online=official("966666666666666662","Patch 7.58 Hotfix status - Servers are online!\nDalamud will need to be validated. We do not have an ETA for how long this will take.",now-2000);
+  const enabled=official("966666666666666663","Dalamud Enabled for Patch 7.58hf1\nAttention Dalamud shoppers! You can find a set of great plugins in our plugin installer, now also available on Patch 7.58hf1.",now-1000,"XIVLauncher & Dalamud #announcements");
+  let r=parseFollowedDalamudMessages([down,online],guild,channel,now);
+  assert.equal(r.status.servers,"available");
+  assert.equal(r.status.state,"working");
+  assert.equal(r.status.eta,"");
+  r=parseFollowedDalamudMessages([enabled,online,down],guild,channel,now);
+  assert.equal(r.status.servers,"available");
+  assert.equal(r.status.state,"available");
+  assert.equal(r.status.patch,"7.58hf1");
+  assert.equal(r.status.messageId,enabled.id);
+});

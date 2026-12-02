@@ -321,7 +321,7 @@ export async function checkFfxivNews(env: NewsEnv, force = false, repairFashion 
     return {ok:false,status:"error",error,channel_id:channelId};
   }
 }
-// Poll the local followed announcement channel hourly, independently of the output board.
+// Poll the local followed announcement channel every 15 minutes, independently of the output board.
 // Discover the existing mods・spam channel only when no explicit source is configured.
 export async function checkDalamudOfficialAnnouncements(env:NewsEnv,at=Date.now()){
   const cfg=await loadConfig(env);
@@ -344,7 +344,9 @@ export async function checkDalamudOfficialAnnouncements(env:NewsEnv,at=Date.now(
         await writeMeta(env,"ffxiv_news_config_v1",JSON.stringify(current));
       }
     }
-    const scan=await pollFollowedDalamud(env,cfg.guildId,source,at);
+    const cursorKey="ffxiv_dalamud_cursor_v3_"+cfg.guildId+"_"+source;
+    const cursor=await readMeta(env,cursorKey);
+    const scan=await pollFollowedDalamud(env,cfg.guildId,source,at,cursor);
     const update=await refreshFfxivDalamudStatus(env,{
       guildId:cfg.guildId,channelId:cfg.channelId,events:cfg.events,
       fashion:cfg.fashion,lodestone:cfg.lodestone,dalamud:cfg.dalamud
@@ -356,7 +358,10 @@ export async function checkDalamudOfficialAnnouncements(env:NewsEnv,at=Date.now(
       state:scan.status?.state||"unknown",verified:update.verified,
       errors:update.errors
     };
-    await writeMeta(env,"ffxiv_dalamud_official_status_v1",JSON.stringify(diagnostic).slice(0,1350));
+    if(update.errors.length===0&&update.verified===1&&scan.lastId&&scan.lastId!==cursor)
+      await writeMeta(env,cursorKey,scan.lastId);
+    if(!cursor||scan.lastId!==cursor||update.updated||update.errors.length)
+      await writeMeta(env,"ffxiv_dalamud_official_status_v1",JSON.stringify(diagnostic).slice(0,1350));
     return {ok:update.errors.length===0,...diagnostic};
   }catch(e:any){
     const diagnostic={at:new Date(at).toISOString(),error:String(e?.message||e).slice(0,180)};
@@ -386,10 +391,8 @@ export async function scheduleFfxivNews(env: NewsEnv, scheduledAt: Date) {
   }
   // Channel Following delivers NEW official messages to this channel after
   // the server subscribes. It cannot backfill pre-subscription announcements.
-  const dalamudHourlyKey="ffxiv_dalamud_hourly_v2";
-  const hour=scheduledAt.toISOString().slice(0,13);
-  if(await readMeta(env,dalamudHourlyKey)!==hour){
-    await writeMeta(env,dalamudHourlyKey,hour);
+  // The global cron already runs every minute. No new cron or persistent socket.
+  if(scheduledAt.getUTCMinutes()%15===0){
     await checkDalamudOfficialAnnouncements(env,scheduledAt.getTime());
   }
   const t=warsawTime(scheduledAt);

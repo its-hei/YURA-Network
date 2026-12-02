@@ -3,7 +3,7 @@
 // thread before the main message is edited. No daily no-news posts.
 import type {LiveEvent} from "./ffxiv-events";
 import {discordFfxivRequest} from "./ffxiv-discord-api.ts";
-import type {DalamudOfficialStatus} from "./ffxiv-dalamud-status.ts";
+import {mergeDalamudStatus,normalizeDalamudStatus,type DalamudOfficialStatus} from "./ffxiv-dalamud-status.ts";
 
 interface Env {DB:D1Database; DISCORD_BOT_TOKEN?:string}
 export type SourceItem={source:string;id:string;title:string;url:string;date:number;image?:string;imageProxy?:string};
@@ -229,43 +229,27 @@ function embedsFor(category:Category,x:Current|null):unknown[]{
       description="Oficjalne informacje o aktualizacji FFXIV.";
       break;
     case "dalamud": {
-      const status=x.dalamudStatus;
-      // Official availability confirmations remain authoritative until a
-      // newer official announcement replaces them, irrespective of age.
-      // The source date is shown so the claim is not presented as a new post.
-      const confirmed=!!status;
-      const label=status?.state==="available"?"🟢 Przywrócone":
+      const status=x.dalamudStatus?normalizeDalamudStatus(x.dalamudStatus):undefined;
+      const servers=status?.servers==="available"?"🟢 Dostępne":
+        status?.servers==="unavailable"?"🔴 Niedostępne":"⚪ Niepotwierdzone";
+      const plugins=status?.state==="available"?"🟢 Przywrócone":
         status?.state==="unavailable"?"🔴 Niedostępne":
-        status?.state==="working"?"🟡 Trwa weryfikacja / aktualizacja":"⚪ Niepotwierdzone";
-      title="Dalamud • status pluginów";
-      description="**Pluginy:** "+(confirmed?label:"⚪ Brak potwierdzonego statusu")+
-        "\n**Wersja stabilna:** "+safe(x.title.replace(/^Dalamud\s+Stable\s*/i,""),60);
-      if(status){
-        description+="\n**Ostatni komunikat:** <t:"+Math.floor(status.at/1000)+":f> • "+
-          safe(status.author,65)+
-          "\n"+safe(status.excerpt,560)+
-          (status.support?"\n**W razie problemów:** "+safe(status.support,360):"")+
-          (status.state!=="available"?
-            "\n**Dlaczego?** "+(status.reason?
-              safe(status.reason,180):"W komunikacie nie podano dokładnej przyczyny."):
-            "")+
-          "\n**Kiedy zadziałają?** "+
-          (status.state==="available"?
-            "Pluginy przywrócone — potwierdzono w ostatnim komunikacie":
-           status.eta?"Podano ETA: "+safe(status.eta,110):
-           "Brak potwierdzonego ETA")+
-          (status.sourceUrl?"\n[Otwórz oryginalne ogłoszenie]("+status.sourceUrl+")":"");
-      }else{
-        description+="\nBrak nowego oficjalnego komunikatu z obserwowanych kanałów "+
-          "XIVLauncher & Dalamud. Sam numer wersji nie potwierdza działania pluginów."+
-          "\n**Kiedy zadziałają?** Brak potwierdzonego ETA.";
-      }
+        status?.state==="working"?"🟡 Trwa weryfikacja":"⚪ Brak potwierdzonego statusu";
+      title=status?.patch?"Dalamud • Patch "+status.patch:"Dalamud • status pluginów";
+      const summary=status?.servers==="unavailable"?"Trwa przerwa techniczna.":
+        status?.state==="available"?"Uruchom ponownie grę przez XIVLauncher, aby aktywować pluginy.":
+        status?.servers==="available"?"Można już logować się do gry. Pluginy nie zostały jeszcze przywrócone.":
+        status?.state==="unavailable"?"Pluginy są niedostępne.":status?.state==="working"?"Trwa sprawdzanie kompatybilności pluginów.":"";
+      description="**Serwery:** "+servers+"\n**Pluginy:** "+plugins+
+        (summary?"\n\n"+summary:"")+
+        (status?"\n\n**Ostatni komunikat:** "+at(status.at):"");
       break;
     }
   }
   const embed:any={
-    color:category==="dalamud"&&x.dalamudStatus?.state==="unavailable"?0xED4245:
+    color:category==="dalamud"&&(x.dalamudStatus?.state==="unavailable"||x.dalamudStatus?.servers==="unavailable")?0xED4245:
        category==="dalamud"&&x.dalamudStatus?.state==="working"?0xF0B232:
+       category==="dalamud"&&x.dalamudStatus?.state==="available"?0x23A55A:
        FFXIV_CARD_PALETTE[category].color,title,
     url:category==="fashion"?"https://fashionreportxiv.com/":
       category==="dalamud"?(x.dalamudStatus?.sourceUrl||"https://dalamud.dev/faq/updates/"):x.url,
@@ -997,20 +981,19 @@ Promise<{checked:number;updated:number;verified:number;errors:string[]}>{
     if(!current)return {checked,updated,verified,errors:["Dalamud version not initialized"]};
     // A missing/new source must never erase a more recent signed-off status.
     const previous=current.dalamudStatus;
-    const chosen=(!status||previous&&previous.at>status.at)?previous:status;
+    const chosen=status?mergeDalamudStatus(previous,status):previous;
     // No seven-day expiry: a confirmed status stays until a newer notice.
     const freshFlag=!!chosen;
     const fresh:Current={...current,dalamudStatusFresh:freshFlag,
       ...(chosen?{dalamudStatus:chosen}:{})};
-    const layoutKey="ffxiv_dalamud_status_layout_v1_"+cfg.guildId+"_"+cfg.channelId;
+    const layoutKey="ffxiv_dalamud_status_layout_v2_"+cfg.guildId+"_"+cfg.channelId;
     const oldLayout=await getMeta(env,layoutKey);
     // New official information gets a new message, not an edit. Repeated polls,
     // manual historical fixtures and presentation-only refreshes stay silent.
     const meaningful=!!chosen&&chosen.sourceKind!=="user-screenshot" &&
       (!previous||chosen.at>=previous.at)&&
-      (!previous||chosen.messageId!==previous.messageId||chosen.excerpt!==previous.excerpt) &&
-      (!previous||chosen.state!==previous.state||chosen.eta!==previous.eta||
-        chosen.reason!==previous.reason||chosen.excerpt!==previous.excerpt);
+      (!previous||chosen.state!==previous.state||chosen.servers!==normalizeDalamudStatus(previous).servers||
+        chosen.patch!==normalizeDalamudStatus(previous).patch);
     if(meaningful&&chosen){
       const desired=(embedsFor("dalamud",fresh) as any[])[0];
       // Archive the former status once in the existing history thread, independently

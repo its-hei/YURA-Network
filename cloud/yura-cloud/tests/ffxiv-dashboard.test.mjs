@@ -17,7 +17,7 @@ const cases=[
   ["event",{id:"thepath",title:"The Path Infernal",url:source,end:Date.UTC(2026,11,9,14,59)},["The Path Infernal","Koniec:","Szczegóły wydarzenia"]],
   ["fashion",{id:"discord-fashion-week-460",title:"Week 460",url:"https://discord.com/channels/111/222/333",image:report,expires:Date.UTC(2026,10,24,8)},["👗 Reset: 24 listopada 2026 09:00","https://fashionreportxiv.com/"]],
   ["patch",{id:"7.58",title:"Patch 7.58 Notes",url:source},["Patch 7.58 Notes","Przeczytaj patch notes"]],
-  ["dalamud",{id:"stable",title:"Dalamud Stable 15.0.4.1",url:"https://github.com/goatcorp/dalamud-distrib"},["Dalamud Stable 15.0.4.1","Wersja stabilna"]]
+  ["dalamud",{id:"stable",title:"Dalamud Stable 15.0.4.1",url:"https://github.com/goatcorp/dalamud-distrib"},["Serwery","Pluginy"]]
 ];
 
 test("Event has a clickable headline above its official rich preview",()=>{
@@ -317,8 +317,8 @@ test("Dalamud card reports plugin status rather than just a stable version numbe
   assert.equal(card.url,"https://dalamud.dev/faq/updates/");
   assert.equal(card.color,0x43C6A2);
   assert.match(card.description,/Pluginy.*Brak potwierdzonego statusu/);
-  assert.match(card.description,/15\.0\.4\.1/);
-  assert.match(card.description,/Brak potwierdzonego ETA/);
+  assert.match(card.description,/Serwery.*Niepotwierdzone/);
+  assert.doesNotMatch(card.description,/15\.0\.4\.1|ETA/);
   assert.ok(!card.description.includes("dalamud-distrib"));
   assert.match(renderFfxivCardText("dalamud",null),/Nie udało się ustalić stabilnej wersji/);
 });
@@ -350,7 +350,7 @@ test("Dalamud informational migration edits only the existing Discord card, pres
       assert.equal(payload.embeds.length,1);
       assert.equal(payload.embeds[0].url,"https://dalamud.dev/faq/updates/");
       assert.equal(payload.embeds[0].color,0x43C6A2);
-      assert.match(payload.embeds[0].description,/Brak potwierdzonego ETA/);
+      assert.match(payload.embeds[0].description,/Serwery.*Niepotwierdzone/);
       assert.deepEqual(payload.allowed_mentions,{parse:[]});
       message={...message,content:payload.content,embeds:payload.embeds};
     }
@@ -405,12 +405,12 @@ test("Official forwarded KazWolfe message publishes a new card before deleting t
     if(method==="POST"){
       const payload=JSON.parse(opts.body);
       assert.equal(payload.content,"");
-      assert.equal(payload.embeds[0].title,"Dalamud • status pluginów");
+      assert.equal(payload.embeds[0].title,"Dalamud • Patch 7.58");
       assert.equal(payload.embeds[0].url,status.sourceUrl);
       assert.match(payload.embeds[0].description,/Przywrócone/);
-      assert.match(payload.embeds[0].description,/15\.0\.4\.1/);
-      assert.match(payload.embeds[0].description,/KazWolfe/);
-      assert.match(payload.embeds[0].description,/Pluginy przywrócone — potwierdzono w ostatnim komunikacie/);
+      assert.match(payload.embeds[0].description,/Serwery.*Dostępne/);
+      assert.match(payload.embeds[0].description,/Uruchom ponownie grę/);
+      assert.doesNotMatch(payload.embeds[0].description,/15\.0\.4\.1|The game servers/);
       assert.deepEqual(payload.allowed_mentions,{parse:[]});
       live={id:"966666666666666666",content:payload.content,embeds:payload.embeds};
     }
@@ -462,12 +462,12 @@ test("Confirmed KazWolfe Patch 7.58 notice is authoritative until superseded, pr
       assert.doesNotMatch(body.embeds[0].description,/testow|archiwaln|Brak aktualnego potwierdzenia/i);
       if(expectedStatus===seed){
         assert.match(body.embeds[0].description,/Przywrócone/);
-        assert.match(body.embeds[0].description,/Pluginy przywrócone/);
-        assert.match(body.embeds[0].description,/wyjątków antywirusa/);
+        assert.match(body.embeds[0].description,/Serwery.*Dostępne/);
+        assert.match(body.embeds[0].description,/Uruchom ponownie grę/);
         assert.match(body.embeds[0].description,/<t:1794348300:f>/);
       }else{
         assert.match(body.embeds[0].description,/Niedostępne/);
-        assert.match(body.embeds[0].description,/Podano ETA: 27 listopada 19:00/);
+        assert.doesNotMatch(body.embeds[0].description,/ETA/);
         assert.doesNotMatch(body.embeds[0].description,/Pluginy przywrócone/);
       }
       assert.doesNotMatch(body.embeds[0].description,/\]\(\)/,"no fake message URL");
