@@ -127,7 +127,7 @@ async function logCloudEvent(env: Env, eventType: string, userLogin = "", displa
 }
 
 async function cloudStatus(env: Env) {
-  const rows = await env.DB.prepare(`SELECT key,value FROM meta WHERE key IN ('stream_live','stream_started_at_utc','last_presence_sample_utc','presence_count','last_points_awarded','last_watch_added_seconds','presence_pending_json','eventsub_chat_status','eventsub_last_check_utc','eventsub_last_error','eventsub_last_chat_utc')`).all<{key:string,value:string}>();
+  const rows = await env.DB.prepare(`SELECT key,value FROM meta WHERE key IN ('stream_live','stream_started_at_utc','last_presence_sample_utc','presence_count','last_points_awarded','last_watch_added_seconds','presence_pending_json','eventsub_chat_status','eventsub_last_check_utc','eventsub_last_error','eventsub_last_chat_utc','presence_last_error','chat_send_last_error','chat_send_last_error_utc','chat_command_last_error','chat_command_last_error_utc')`).all<{key:string,value:string}>();
   const meta = new Map<string, string>((rows.results ?? []).map(x => [String(x.key), String(x.value ?? "")] as [string, string]));
   const live = meta.get("stream_live") === "1";
   let pendingPresence: PendingPresenceState | null = null;
@@ -147,6 +147,11 @@ async function cloudStatus(env: Env) {
     eventsub_last_check_utc: meta.get("eventsub_last_check_utc") || null,
     eventsub_last_error: meta.get("eventsub_last_error") || null,
     eventsub_last_chat_utc: meta.get("eventsub_last_chat_utc") || null,
+    presence_last_error: meta.get("presence_last_error") || "",
+    chat_send_last_error: meta.get("chat_send_last_error") || "",
+    chat_send_last_error_utc: meta.get("chat_send_last_error_utc") || null,
+    chat_command_last_error: meta.get("chat_command_last_error") || "",
+    chat_command_last_error_utc: meta.get("chat_command_last_error_utc") || null,
     discord_leave_status: "local",
     discord_leave_last_check_utc: null,
     discord_leave_last_error: null,
@@ -375,6 +380,23 @@ async function loadDiscordTwitchVips(env:Env) {
   return all;
 }
 
+// Diagnostics are best-effort, and never decide whether a command executes.
+function safeRuntimeError(error:unknown):string{
+  return String(error instanceof Error ? error.message : error)
+    .replace(/https?:\/\/[^\s]+/gi,"[URL]")
+    .replace(/(?:Bearer\s+|access_token[=:]\s*|refresh_token[=:]\s*|client_secret[=:]\s*)[^\s&,"]+/gi,"[credential]")
+    .replace(/[\r\n]+/g," ").slice(0,300);
+}
+async function rememberRuntimeError(env:Env,key:"presence_last_error"|"chat_send_last_error"|"chat_command_last_error",error:unknown){
+  try{
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        .bind(key,safeRuntimeError(error)),
+      env.DB.prepare("INSERT INTO meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        .bind(key+"_utc",nowIso())
+    ]);
+  }catch(e){console.warn("Runtime diagnostic unavailable",key,safeRuntimeError(e));}
+}
 async function sendChat(env: Env, message: string, replyParentMessageId?: string) {
   // Use an App Access Token for the actual send. The durable bot/broadcaster grants
   // authorize the app; App Access is what makes Twitch render the official Chat Bot badge.
@@ -395,13 +417,23 @@ async function sendChat(env: Env, message: string, replyParentMessageId?: string
     body: JSON.stringify(payload)
   });
 
-  let appToken = await getAppAccessToken(env);
-  let res = await make(appToken);
-  if (res.status === 401) {
-    appToken = await getAppAccessToken(env, true);
-    res = await make(appToken);
+  try{
+    let appToken = await getAppAccessToken(env);
+    let res = await make(appToken);
+    if (res.status === 401) {
+      appToken = await getAppAccessToken(env, true);
+      res = await make(appToken);
+    }
+    if (!res.ok) throw new Error(`Twitch chat send HTTP ${res.status}`);
+    const result:any=await res.json();
+    // Helix can return 200 even when the message was dropped by Twitch.
+    // Do not retry an uncertain send or re-execute a points transaction.
+    const sent=result?.data?.[0];
+    if(sent?.is_sent!==true)throw new Error("Twitch chat not confirmed: "+String(sent?.drop_reason?.code||"missing confirmation").slice(0,100));
+  }catch(e){
+    await rememberRuntimeError(env,"chat_send_last_error",e);
+    throw e;
   }
-  if (!res.ok) throw new Error(`Twitch chat send ${res.status}: ${await res.text()}`);
 }
 
 async function ensureAccount(env: Env, userId: string, loginRaw: string, displayRaw: string) {
@@ -4139,8 +4171,10 @@ export default {
       }
       if (kind === "notification" && payload?.subscription?.type === "channel.chat.message") {
         ctx.waitUntil((async () => {
-          await setMeta(env, "eventsub_last_chat_utc", nowIso());
-          await handleChatMessage(env,payload.event as TwitchChatEvent);
+          try{await setMeta(env, "eventsub_last_chat_utc", nowIso());}
+          catch(e){console.warn("Chat timestamp unavailable",safeRuntimeError(e));}
+          try{await handleChatMessage(env,payload.event as TwitchChatEvent);}
+          catch(e){await rememberRuntimeError(env,"chat_command_last_error",e);console.error("Chat handler failed",safeRuntimeError(e));}
         })());
         return new Response("ok",{status:202});
       }
@@ -4170,26 +4204,27 @@ export default {
     if(vipSyncAt.getUTCMinutes()%5===2)
       ctx.waitUntil(syncDiscordAutoRoles(env).catch(e=>console.warn("Discord automatic roles:",String(e))));
     ctx.waitUntil((async () => {
-      // Deadline alarms handle manual raffle; cron is recovery only.
-      await warnYuraRaffleIfDue(env);
-      await finishYuraRaffleIfDue(env);
+      // Presence must run independently of failed raffle notices and EventSub
+      // maintenance. Keep the existing single sample and 10-minute flush.
+      const scheduledAt = new Date(_controller.scheduledTime);
+      try{
+        await samplePresence(env, scheduledAt.getUTCMinutes() % PRESENCE_INTERVAL_MINUTES === 0);
+        if(await getMetaValue(env,"presence_last_error"))await setMeta(env,"presence_last_error","");
+      }catch(e){await rememberRuntimeError(env,"presence_last_error",e);console.warn("Presence failed",safeRuntimeError(e));}
       const base = (env.CLOUD_PUBLIC_URL || "").trim();
       if (base) {
         try { await ensureEventSub(env, base); }
         catch (e:any) {
-          await env.DB.batch([
+          try{await env.DB.batch([
+            env.DB.prepare("INSERT INTO meta(key,value) VALUES('eventsub_chat_status','error:check-failed') ON CONFLICT(key) DO UPDATE SET value=excluded.value"),
             env.DB.prepare("INSERT INTO meta(key,value) VALUES('eventsub_last_check_utc',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(nowIso()),
-            env.DB.prepare("INSERT INTO meta(key,value) VALUES('eventsub_last_error',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(String(e?.message ?? e).slice(0,1000))
-          ]);
+            env.DB.prepare("INSERT INTO meta(key,value) VALUES('eventsub_last_error',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(safeRuntimeError(e))
+          ]);}catch(diag){console.warn("EventSub diagnostic unavailable",safeRuntimeError(diag));}
         }
       }
-      const scheduledAt = new Date(_controller.scheduledTime);
-
-      // Presence is sampled each minute into one compact pending row so viewers do not
-      // lose partial intervals. Account/watchtime/transaction writes flush every 10 minutes.
-      await samplePresence(env, scheduledAt.getUTCMinutes() % PRESENCE_INTERVAL_MINUTES === 0);
-      await warnYuraRaffleIfDue(env);
-      await finishYuraRaffleIfDue(env);
+      // A failure in a notification must not prevent unrelated recovery work.
+      try{await warnYuraRaffleIfDue(env);}catch(e){console.warn("Raffle warning",safeRuntimeError(e));}
+      try{await finishYuraRaffleIfDue(env);}catch(e){console.warn("Raffle finish",safeRuntimeError(e));}
       await recoverJackpots(env);
       await ensureMonthlyLevelProgress(env);
       if (scheduledAt.getUTCMinutes() === 0) {

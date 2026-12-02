@@ -125,6 +125,9 @@ jobs:
       - name: Test self-role panel permissions and button flow
         run: node --experimental-strip-types --test cloud/yura-cloud/tests/discord-self-roles.test.mjs
 
+      - name: Verify runtime recovery guards
+        run: python3 cloud/yura-cloud/tests/test_runtime_recovery.py
+
       - name: Type-check YURA Cloud TypeScript
         working-directory: cloud/yura-cloud
         run: npx tsc --noEmit
@@ -148,6 +151,13 @@ jobs:
           curl --retry 4 --retry-delay 3 --retry-connrefused -fsS \
             'https://yura-cloud.heiyeshi.workers.dev/health' \
             | python3 -c 'import json,sys; v=json.load(sys.stdin); assert v.get("ok") is True, "Worker health check did not return ok=true"; print("YURA Cloud HEALTHY:",v.get("version","version unavailable"))'
+
+      - name: Diagnose production Twitch chat and accrual (read-only)
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --max-time 15 -fsS 'https://yura-cloud.heiyeshi.workers.dev/api/status' | python3 -c 'import json,sys; v=json.load(sys.stdin); keys=("ok","stream_live","stream_started_at_utc","last_presence_sample_utc","present_count","last_points_awarded","last_watch_added_seconds","eventsub_chat_status","eventsub_last_check_utc","eventsub_last_chat_utc","presence_last_error","chat_send_last_error_utc","chat_command_last_error_utc"); print("RUNTIME STATUS:",json.dumps({k:v.get(k) for k in keys})); print("ERROR FLAGS:",json.dumps({k:bool(v.get(k)) for k in ("eventsub_last_error","presence_last_error","chat_send_last_error","chat_command_last_error")}))'
 
       - name: Diagnose FC Linkshell role gate status (read-only)
         continue-on-error: true
