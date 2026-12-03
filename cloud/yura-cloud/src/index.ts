@@ -299,31 +299,63 @@ async function ensureEventSub(env: Env, callbackBase: string) {
   return { ok: chatHealthy, results };
 }
 
-async function refreshUserToken(env: Env, kind: "bot" | "broadcaster", refreshToken: string) {
-  let clientId = env.TWITCH_CLIENT_ID;
-  let clientSecret = env.TWITCH_CLIENT_SECRET;
-  if (kind === "broadcaster") {
-    const syncedClientId = (await getMetaValue(env, "oauth_broadcaster_client_id")).trim();
-    if (syncedClientId) {
-      clientId = syncedClientId;
-      // Desktop Public / Device Code grants refresh without a client secret.
-      if (clientId !== env.TWITCH_CLIENT_ID) clientSecret = "";
+// Coordinate refresh ownership across Worker isolates using an expiring D1 lease.
+const DESKTOP_PUBLIC_OAUTH_CLIENT_ID = "iiujtq3hqv5rvlqcb81n758jcjzgmh";
+type OAuthKind = "bot" | "broadcaster";
+async function withOAuthLease<T>(env: Env, kind: OAuthKind, work: () => Promise<T>): Promise<T> {
+  const key = "oauth_refresh_lease_" + kind;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const owner = new Date(Date.now() + 90000).toISOString() + "|" + crypto.randomUUID();
+    const acquired = await env.DB.prepare(`INSERT INTO meta(key,value) VALUES(?1,?2)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE substr(meta.value,1,24)<=?3`)
+      .bind(key, owner, nowIso()).run();
+    if (Number(acquired.meta.changes ?? 0) > 0) {
+      try { return await work(); }
+      finally {
+        try { await env.DB.prepare("DELETE FROM meta WHERE key=?1 AND value=?2").bind(key,owner).run(); }
+        catch { /* Lease expires automatically. */ }
+      }
     }
+    await new Promise(resolve => setTimeout(resolve, 750));
   }
-  const body = new URLSearchParams({
-    grant_type: "refresh_token",
-    refresh_token: refreshToken,
-    client_id: clientId
+  throw new Error("Twitch OAuth refresh busy; retry shortly");
+}
+async function refreshUserToken(env: Env, kind: OAuthKind, observedRefresh: string, observedAccess: string) {
+  return withOAuthLease(env, kind, async () => {
+    const row = await env.DB.prepare("SELECT access_token,refresh_token,expires_at_utc FROM oauth_tokens WHERE kind=?1").bind(kind).first<any>();
+    const access = String(row?.access_token || (kind === "bot" ? env.TWITCH_BOT_ACCESS_TOKEN : env.TWITCH_BROADCASTER_ACCESS_TOKEN) || "");
+    const refresh = String(row?.refresh_token || (kind === "bot" ? env.TWITCH_BOT_REFRESH_TOKEN : env.TWITCH_BROADCASTER_REFRESH_TOKEN) || "");
+    if (access && (access !== observedAccess || refresh !== observedRefresh) &&
+        Date.parse(String(row?.expires_at_utc ?? "")) > Date.now() + 30000) return access;
+    if (!refresh) throw new Error("Twitch OAuth refresh grant missing");
+    let clientId = env.TWITCH_CLIENT_ID;
+    let clientSecret = env.TWITCH_CLIENT_SECRET;
+    if (kind === "broadcaster") {
+      const syncedClientId = (await getMetaValue(env, "oauth_broadcaster_client_id")).trim();
+      if (syncedClientId) {
+        clientId = syncedClientId;
+        if (clientId !== env.TWITCH_CLIENT_ID || clientId === DESKTOP_PUBLIC_OAUTH_CLIENT_ID) clientSecret = "";
+      }
+    }
+    const body = new URLSearchParams({grant_type:"refresh_token",refresh_token:refresh,client_id:clientId});
+    if (clientSecret) body.set("client_secret",clientSecret);
+    const res = await fetch("https://id.twitch.tv/oauth2/token",{method:"POST",body,signal:AbortSignal.timeout(20000)});
+    if (!res.ok) {
+      const detail = await res.json().catch(() => ({})) as any;
+      const invalid = /invalid refresh token/i.test(String(detail?.message ?? ""));
+      throw new Error(`Twitch token refresh ${kind} HTTP ${res.status}${invalid ? " invalid refresh token" : ""}`);
+    }
+    const data:any = await res.json();
+    const newAccess = String(data.access_token ?? "").trim();
+    const newRefresh = String(data.refresh_token ?? "").trim();
+    if (!newAccess || (!newRefresh && clientId === DESKTOP_PUBLIC_OAUTH_CLIENT_ID))
+      throw new Error("Twitch returned incomplete OAuth refresh credentials");
+    const expiresAt = new Date(Date.now()+Math.max(60,Number(data.expires_in ?? 3600)-60)*1000).toISOString();
+    await env.DB.prepare(`INSERT INTO oauth_tokens(kind,access_token,refresh_token,expires_at_utc,updated_at_utc) VALUES(?1,?2,?3,?4,?5)
+      ON CONFLICT(kind) DO UPDATE SET access_token=excluded.access_token,refresh_token=excluded.refresh_token,expires_at_utc=excluded.expires_at_utc,updated_at_utc=excluded.updated_at_utc`)
+      .bind(kind,newAccess,newRefresh || refresh,expiresAt,nowIso()).run();
+    return newAccess;
   });
-  if (clientSecret) body.set("client_secret", clientSecret);
-  const res = await fetch("https://id.twitch.tv/oauth2/token", { method: "POST", body });
-  if (!res.ok) throw new Error(`Twitch token refresh ${kind} ${res.status}: ${await res.text()}`);
-  const data:any = await res.json();
-  const expiresAt = new Date(Date.now() + Math.max(60, Number(data.expires_in ?? 3600) - 60) * 1000).toISOString();
-  await env.DB.prepare(`INSERT INTO oauth_tokens(kind,access_token,refresh_token,expires_at_utc,updated_at_utc) VALUES(?1,?2,?3,?4,?5)
-    ON CONFLICT(kind) DO UPDATE SET access_token=excluded.access_token,refresh_token=excluded.refresh_token,expires_at_utc=excluded.expires_at_utc,updated_at_utc=excluded.updated_at_utc`)
-    .bind(kind, String(data.access_token ?? ""), String(data.refresh_token ?? refreshToken), expiresAt, nowIso()).run();
-  return String(data.access_token ?? "");
 }
 
 async function getUserToken(env: Env, kind: "bot" | "broadcaster") {
@@ -333,8 +365,8 @@ async function getUserToken(env: Env, kind: "bot" | "broadcaster") {
   const access = String(row?.access_token || envAccess || "");
   const refresh = String(row?.refresh_token || envRefresh || "");
   const expires = row?.expires_at_utc ? Date.parse(String(row.expires_at_utc)) : 0;
-  if (!access && refresh) return refreshUserToken(env, kind, refresh);
-  if (expires && expires <= Date.now() + 30000 && refresh) return refreshUserToken(env, kind, refresh);
+  if (!access && refresh) return refreshUserToken(env, kind, refresh, access);
+  if (expires && expires <= Date.now() + 30000 && refresh) return refreshUserToken(env, kind, refresh, access);
   return access;
 }
 
@@ -355,7 +387,7 @@ async function twitchApi(env: Env, url: string, init: RequestInit = {}, kind: "b
     const row = await env.DB.prepare("SELECT refresh_token FROM oauth_tokens WHERE kind=?1").bind(kind).first<any>();
     const refresh = String(row?.refresh_token || (kind === "bot" ? env.TWITCH_BOT_REFRESH_TOKEN : env.TWITCH_BROADCASTER_REFRESH_TOKEN) || "");
     if (refresh) {
-      token = await refreshUserToken(env, kind, refresh);
+      token = await refreshUserToken(env, kind, refresh, token);
       res = await make(token);
     }
   }
@@ -3033,26 +3065,45 @@ async function pollCloudCommunityChanges(env: Env) {
   ]);
 }
 
+// Older Desktop versions must never overwrite the Cloud-owned grant.
 async function handleBroadcasterOauthSync(req: Request, env: Env) {
   if (!await requireBroadcasterToken(req,env)) return json({error:"unauthorized"},401);
+  return json({ok:true,stored:false,ignored:true,reason:"separate Cloud authorization required"});
+}
+
+async function handleDedicatedCloudOauth(req: Request, env: Env) {
+  if (!await requireBroadcasterToken(req,env)) return json({error:"unauthorized"},401);
+  if (req.method === "GET") {
+    const dedicated = (await getMetaValue(env,"oauth_broadcaster_owner")) === "cloud";
+    return json({ok:true,dedicated});
+  }
   let body:any;
   try { body = await req.json(); } catch { return json({error:"invalid json"},400); }
-
   const access = String(body?.access_token ?? "").trim();
   const refresh = String(body?.refresh_token ?? "").trim();
-  const expiresAt = String(body?.expires_at_utc ?? "").trim();
   const clientId = String(body?.client_id ?? "").trim();
-  if (!access || !refresh || !clientId) return json({error:"access_token, refresh_token and client_id are required"},400);
-
-  await env.DB.batch([
-    env.DB.prepare(`INSERT INTO oauth_tokens(kind,access_token,refresh_token,expires_at_utc,updated_at_utc) VALUES('broadcaster',?1,?2,?3,?4)
-      ON CONFLICT(kind) DO UPDATE SET access_token=excluded.access_token,refresh_token=excluded.refresh_token,expires_at_utc=excluded.expires_at_utc,updated_at_utc=excluded.updated_at_utc`)
-      .bind(access,refresh,expiresAt,nowIso()),
-    env.DB.prepare("INSERT INTO meta(key,value) VALUES('oauth_broadcaster_client_id',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(clientId)
-  ]);
-
-  await setMeta(env,"community_watch_last_error","");
-  return json({ok:true,stored:true,client_id:clientId});
+  const localAccess = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i,"").trim();
+  if (!access || !refresh || access === localAccess || clientId !== DESKTOP_PUBLIC_OAUTH_CLIENT_ID)
+    return json({error:"a separate Cloud grant is required"},400);
+  const validation = await fetch("https://id.twitch.tv/oauth2/validate",{headers:{Authorization:`OAuth ${access}`},signal:AbortSignal.timeout(15000)});
+  if (!validation.ok) return json({error:"Cloud grant could not be validated"},400);
+  const grant:any = await validation.json();
+  const required = ["moderator:read:followers","channel:read:subscriptions","channel:manage:vips","moderation:read"];
+  if (String(grant.user_id) !== String(env.TWITCH_BROADCASTER_ID) || grant.client_id !== clientId ||
+      !Array.isArray(grant.scopes) || required.some(scope => !grant.scopes.includes(scope)) ||
+      Number(grant.expires_in) <= 60)
+    return json({error:"wrong broadcaster, client or missing Cloud scopes"},400);
+  return withOAuthLease(env,"broadcaster",async () => {
+    const expiresAt = new Date(Date.now()+Number(grant.expires_in)*1000).toISOString();
+    await env.DB.batch([
+      env.DB.prepare(`INSERT INTO oauth_tokens(kind,access_token,refresh_token,expires_at_utc,updated_at_utc) VALUES('broadcaster',?1,?2,?3,?4)
+        ON CONFLICT(kind) DO UPDATE SET access_token=excluded.access_token,refresh_token=excluded.refresh_token,expires_at_utc=excluded.expires_at_utc,updated_at_utc=excluded.updated_at_utc`)
+        .bind(access,refresh,expiresAt,nowIso()),
+      env.DB.prepare("INSERT INTO meta(key,value) VALUES('oauth_broadcaster_client_id',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(clientId),
+      env.DB.prepare("INSERT INTO meta(key,value) VALUES('oauth_broadcaster_owner','cloud') ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+    ]);
+    return json({ok:true,stored:true,dedicated:true});
+  });
 }
 
 async function handleCommunityWatchSettings(req: Request, env: Env) {
@@ -4137,6 +4188,7 @@ export default {
     if (url.pathname === "/api/command-settings" && req.method === "PUT") return handleCommandSettings(req,env);
     if (url.pathname === "/api/discord-member-leave-settings" && req.method === "PUT") return handleDiscordMemberLeaveSettings(req,env);
     if (url.pathname === "/api/oauth-sync" && req.method === "PUT") return handleBroadcasterOauthSync(req,env);
+    if (url.pathname === "/api/oauth-cloud-grant" && (req.method === "GET" || req.method === "PUT")) return handleDedicatedCloudOauth(req,env);
     if (url.pathname === "/api/community-watch-settings" && req.method === "PUT") return handleCommunityWatchSettings(req,env);
     if (url.pathname === "/api/cloud-runtime-settings" && req.method === "GET") return apiCloudRuntimeSettings(env);
     if (url.pathname === "/api/cloud-runtime-settings" && req.method === "PUT") return handleCloudRuntimeSettings(req,env);
