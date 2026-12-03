@@ -421,9 +421,13 @@ function safeRuntimeError(error:unknown):string{
 }
 async function rememberRuntimeError(env:Env,key:"presence_last_error"|"chat_send_last_error"|"chat_command_last_error",error:unknown){
   try{
+    const message=safeRuntimeError(error);
+    const previous=await env.DB.prepare("SELECT key,value FROM meta WHERE key IN (?1,?2)").bind(key,key+"_utc").all<{key:string;value:string}>();
+    const prior=new Map((previous.results??[]).map(x=>[x.key,x.value]));
+    if(prior.get(key)===message && Date.now()-Date.parse(prior.get(key+"_utc")??"")<15*60000)return;
     await env.DB.batch([
-      env.DB.prepare("INSERT INTO meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
-        .bind(key,safeRuntimeError(error)),
+      env.DB.prepare("INSERT INTO meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE meta.value<>excluded.value")
+        .bind(key,message),
       env.DB.prepare("INSERT INTO meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
         .bind(key+"_utc",nowIso())
     ]);
@@ -2308,13 +2312,27 @@ async function viewerQualification(env:Env,loginRaw:string,userId=""):Promise<{q
   return await env.DB.prepare("SELECT qualified_at FROM viewer_chat_qualification WHERE login=?1 AND messages>=5")
     .bind(login).first<{qualified_at:string}>();
 }
-async function qualifiedChatters(env:Env,viewers:any[]):Promise<any[]>{
-  const result:any[]=[];
-  for(const viewer of viewers){
-    if(await viewerQualification(env,String(viewer?.user_login??""),String(viewer?.user_id??"")))
-      result.push(viewer);
+// Bound parameters stay below the D1 100-parameter limit. An indexed lookup
+// preserves the five-message threshold and qualification timestamp exactly.
+async function qualificationBatch(env:Env, identities:{login:string;userId:string}[]):Promise<Map<string,{qualified_at:string}>>{
+  const result=new Map<string,{qualified_at:string}>();
+  const logins=[...new Set(identities.filter(x=>x.login&&!knownBotLogin(x.login)&&
+    x.userId!==env.TWITCH_BOT_USER_ID&&x.userId!==env.TWITCH_BROADCASTER_ID).map(x=>norm(x.login)))];
+  for(let offset=0;offset<logins.length;offset+=90){
+    const chunk=logins.slice(offset,offset+90);
+    const rows=await env.DB.prepare("SELECT login,qualified_at FROM viewer_chat_qualification WHERE messages>=5 AND login IN ("+chunk.map(()=>"?").join(",")+")")
+      .bind(...chunk).all<{login:string;qualified_at:string}>();
+    for(const row of rows.results??[])result.set(norm(row.login),{qualified_at:row.qualified_at});
   }
   return result;
+}
+function qualificationFromBatch(env:Env, batch:Map<string,{qualified_at:string}>,login:string,userId:string){
+  return !login||knownBotLogin(login)||userId===env.TWITCH_BOT_USER_ID||userId===env.TWITCH_BROADCASTER_ID
+    ? null : batch.get(login)??null;
+}
+async function qualifiedChatters(env:Env,viewers:any[]):Promise<any[]>{
+  const batch=await qualificationBatch(env,viewers.map(v=>({login:norm(String(v?.user_login??"")),userId:String(v?.user_id??"")})));
+  return viewers.filter(v=>qualificationFromBatch(env,batch,norm(String(v?.user_login??"")),String(v?.user_id??"")));
 }
 
 async function handleChatMessage(env: Env, event: TwitchChatEvent) {
@@ -2441,11 +2459,12 @@ async function flushPendingPresence(env: Env, pending: PendingPresenceState, flu
   const streamKey = await getMetaValue(env,'stream_started_at_utc');
   const monthKey = monthKeyWarsaw();
 
+  const qualificationRows=await qualificationBatch(env,Object.entries(pending.users).map(([login,user])=>({login:norm(login),userId:user.user_id})));
   for (const [loginRaw, user] of Object.entries(pending.users)) {
     const login = norm(loginRaw);
     let seconds = Math.max(0, Math.trunc(Number(user.seconds) || 0));
     if (!login || seconds <= 0) continue;
-    const qualification=await viewerQualification(env,login,user.user_id);
+    const qualification=qualificationFromBatch(env,qualificationRows,login,user.user_id);
     if(!qualification)continue;
     const since=Date.parse(qualification.qualified_at);
     if(Number.isFinite(since)){
@@ -2579,11 +2598,12 @@ async function samplePresence(env: Env, flushAccounts: boolean) {
   const data:any = await res.json();
   const viewers:any[] = Array.isArray(data.data) ? data.data : [];
   let presentCount = 0;
+  const qualificationRows=await qualificationBatch(env,viewers.map(v=>({login:norm(v.user_login??""),userId:String(v.user_id??"")})));
 
   for (const v of viewers) {
     const login = norm(v.user_login ?? "");
     if (!login || v.user_id === env.TWITCH_BOT_USER_ID) continue;
-    const qualification=await viewerQualification(env,login,String(v.user_id??""));
+    const qualification=qualificationFromBatch(env,qualificationRows,login,String(v.user_id??""));
     if(!qualification){delete pending.users[login];continue;}
     presentCount++;
     const current = pending.users[login] ?? {
@@ -4247,9 +4267,9 @@ export default {
     // FFXIV sources are checked once at 10:00 Europe/Warsaw (DST-aware).
     // Independent waitUntil: news outages cannot block stream/presence cron jobs.
     ctx.waitUntil(scheduleFfxivNews(env,vipSyncAt).catch(e=>console.warn("FFXIV News:",String(e))));
-    // Legacy Zira replacement: one owned button-role panel, auto-published
-    // on the first Cloud cron tick. Existing Zira messages remain untouched.
-    ctx.waitUntil(ensureSelfRolePanel(env).catch(e=>console.warn("Self roles:",String(e))));
+    // Existing panel buttons remain event-driven; only missing-panel recovery is periodic.
+    if(vipSyncAt.getUTCMinutes()%15===0)
+      ctx.waitUntil(ensureSelfRolePanel(env).catch(e=>console.warn("Self roles:",String(e))));
     if(vipSyncAt.getUTCHours()===3 && vipSyncAt.getUTCMinutes()===0) ctx.waitUntil(syncDiscordVips(env,()=>loadDiscordTwitchVips(env)).catch(e=>console.warn("Discord VIP sync:",String(e))));
     // Five-minute fail-closed FC Linkshell role AND gate (XIV + FC -> FC XIV).
     // Independent of Desktop, FFXIV feeds and the once-daily Twitch VIP sync.
@@ -4265,7 +4285,15 @@ export default {
       }catch(e){await rememberRuntimeError(env,"presence_last_error",e);console.warn("Presence failed",safeRuntimeError(e));}
       const base = (env.CLOUD_PUBLIC_URL || "").trim();
       if (base) {
-        try { await ensureEventSub(env, base); }
+        try {
+          const status=await env.DB.prepare("SELECT key,value FROM meta WHERE key IN ('eventsub_chat_status','eventsub_last_check_utc')").all<{key:string;value:string}>();
+          const meta=new Map((status.results??[]).map(x=>[x.key,x.value]));
+          const age=Date.now()-Date.parse(meta.get("eventsub_last_check_utc")??"");
+          const healthy=meta.get("eventsub_chat_status")==="enabled";
+          // Preserve fast repair of missing/failed/pending subscriptions. A healthy
+          // subscription does not require a full Twitch enumeration every minute.
+          if(!healthy||!Number.isFinite(age)||age>=15*60000) await ensureEventSub(env, base);
+        }
         catch (e:any) {
           try{await env.DB.batch([
             env.DB.prepare("INSERT INTO meta(key,value) VALUES('eventsub_chat_status','error:check-failed') ON CONFLICT(key) DO UPDATE SET value=excluded.value"),
@@ -4278,8 +4306,9 @@ export default {
       try{await warnYuraRaffleIfDue(env);}catch(e){console.warn("Raffle warning",safeRuntimeError(e));}
       try{await finishYuraRaffleIfDue(env);}catch(e){console.warn("Raffle finish",safeRuntimeError(e));}
       await recoverJackpots(env);
-      await ensureMonthlyLevelProgress(env);
       if (scheduledAt.getUTCMinutes() === 0) {
+        // EXP writers independently initialize the monthly baseline before awarding XP.
+        await ensureMonthlyLevelProgress(env);
         await attemptGrantMonthlyVip(env);
         const pending=await env.DB.prepare(`SELECT login FROM vip_permanent_awards WHERE status='pending' ORDER BY created_at_utc LIMIT 5`).all<{login:string}>();
         for (const row of pending.results||[]) await tryGrantPendingPermanentVip(env,row.login);
