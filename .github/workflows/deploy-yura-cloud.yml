@@ -127,6 +127,10 @@ jobs:
 
       - name: Verify runtime recovery guards
         run: python3 cloud/yura-cloud/tests/test_runtime_recovery.py
+      - name: Verify resource and OAuth ownership guards
+        run: |
+          python3 cloud/yura-cloud/tests/test_resource_guards.py
+          python3 cloud/yura-cloud/tests/test_auth_ownership.py
 
       - name: Type-check YURA Cloud TypeScript
         working-directory: cloud/yura-cloud

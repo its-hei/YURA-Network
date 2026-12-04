@@ -320,6 +320,11 @@ async function withOAuthLease<T>(env: Env, kind: OAuthKind, work: () => Promise<
   }
   throw new Error("Twitch OAuth refresh busy; retry shortly");
 }
+// Store a fingerprint only in the private D1 metadata, never in logs or API responses.
+async function oauthGrantFingerprint(refresh:string):Promise<string>{
+  const bytes=new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(refresh)));
+  return Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");
+}
 async function refreshUserToken(env: Env, kind: OAuthKind, observedRefresh: string, observedAccess: string) {
   return withOAuthLease(env, kind, async () => {
     const row = await env.DB.prepare("SELECT access_token,refresh_token,expires_at_utc FROM oauth_tokens WHERE kind=?1").bind(kind).first<any>();
@@ -337,12 +342,22 @@ async function refreshUserToken(env: Env, kind: OAuthKind, observedRefresh: stri
         if (clientId !== env.TWITCH_CLIENT_ID || clientId === DESKTOP_PUBLIC_OAUTH_CLIENT_ID) clientSecret = "";
       }
     }
+    // Older Desktop versions copied the SAME one-use public refresh grant to
+    // Cloud. Do not spend it, even if a legacy sync had already stored it.
+    if(kind==="broadcaster" && clientId===DESKTOP_PUBLIC_OAUTH_CLIENT_ID &&
+       (await getMetaValue(env,"oauth_broadcaster_owner"))!=="cloud")
+      throw new Error("Separate CLOUD AUTH required; legacy Desktop refresh is blocked");
+    const rejectedKey="oauth_refresh_rejected_"+kind;
+    const fingerprint=await oauthGrantFingerprint(refresh);
+    if(await getMetaValue(env,rejectedKey)===fingerprint)
+      throw new Error("Twitch "+kind+" invalid refresh token; separate authorization required");
     const body = new URLSearchParams({grant_type:"refresh_token",refresh_token:refresh,client_id:clientId});
     if (clientSecret) body.set("client_secret",clientSecret);
     const res = await fetch("https://id.twitch.tv/oauth2/token",{method:"POST",body,signal:AbortSignal.timeout(20000)});
     if (!res.ok) {
       const detail = await res.json().catch(() => ({})) as any;
-      const invalid = /invalid refresh token/i.test(String(detail?.message ?? ""));
+      const invalid = (res.status===400||res.status===401) && /invalid refresh token/i.test(String(detail?.message ?? ""));
+      if(invalid) await setMeta(env,rejectedKey,fingerprint);
       throw new Error(`Twitch token refresh ${kind} HTTP ${res.status}${invalid ? " invalid refresh token" : ""}`);
     }
     const data:any = await res.json();
@@ -3095,7 +3110,9 @@ async function handleDedicatedCloudOauth(req: Request, env: Env) {
   if (!await requireBroadcasterToken(req,env)) return json({error:"unauthorized"},401);
   if (req.method === "GET") {
     const dedicated = (await getMetaValue(env,"oauth_broadcaster_owner")) === "cloud";
-    return json({ok:true,dedicated});
+    const row=await env.DB.prepare("SELECT refresh_token,expires_at_utc,updated_at_utc FROM oauth_tokens WHERE kind='broadcaster'").first<any>();
+    const rejected=!!row?.refresh_token && (await getMetaValue(env,"oauth_refresh_rejected_broadcaster"))===await oauthGrantFingerprint(String(row.refresh_token));
+    return json({ok:true,dedicated,rejected,expires_at_utc:String(row?.expires_at_utc??""),updated_at_utc:String(row?.updated_at_utc??"")});
   }
   let body:any;
   try { body = await req.json(); } catch { return json({error:"invalid json"},400); }
@@ -4124,9 +4141,12 @@ async function handleAdminImport(req: Request, env: Env) {
 async function handleAdminOauth(req: Request, env: Env) {
   if (!requireAdmin(req, env)) return json({error:"unauthorized"},401);
   const body:any = await req.json();
+  // Legacy Desktop export must not reintroduce a shared broadcaster refresh.
+  // An operator must use the dedicated grant endpoint, which validates ownership.
+  if(body?.broadcaster) return json({error:"Legacy broadcaster seeding disabled; use separate CLOUD AUTH"},409);
   const now = nowIso();
   const stmts = [];
-  for (const kind of ["bot","broadcaster"] as const) {
+  for (const kind of ["bot"] as const) {
     const x = body?.[kind];
     if (!x) continue;
     const access = String(x.access_token ?? "");
