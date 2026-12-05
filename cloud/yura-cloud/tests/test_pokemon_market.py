@@ -209,5 +209,35 @@ class SlotMarketSafety(unittest.TestCase):
         self.assertEqual((self.roster("101"),self.roster("202"),self.balances()),before)
         self.assertEqual(self.reservations(),1)
 
+class MultiWordPokemonCommands(unittest.TestCase):
+    def test_all_three_commands_use_full_species_name(self):
+        source=(MIGRATION.parent.parent/"src/index.ts").read_text(encoding="utf-8")
+        sell=source.split('if(key==="pokesell"){',1)[1].split('if(key==="pokeaccept"){',1)[0]
+        accept=source.split('if(key==="pokeaccept"){',1)[1].split("// Completed trades",1)[0]
+        roll=source.split('if (key === "pokeroll") {',1)[1].split('if (key === "watchtime")',1)[0]
+        self.assertIn('parts.slice(2,-1).join(" ")',sell)
+        self.assertIn('findTradePokemon(sp.owned,pokemonName)',sell)
+        self.assertIn('parts.slice(1,-1).join(" ")',accept)
+        self.assertIn('findTradePokemon(places.owned,pokemonName)',accept)
+        for block in (sell,accept):
+            self.assertIn('parsePrice(parts[parts.length-1])',block)
+        self.assertIn("parts.slice(1).join(' ').trim()",roll)
+        self.assertIn('findTradePokemon(places.owned,target)',roll)
+        self.assertNotIn('parts.length>2',roll)
+    def test_species_lookup_variants(self):
+        import subprocess
+        source=(MIGRATION.parent.parent/"src/index.ts").read_text(encoding="utf-8")
+        helper=source.split("function findTradePokemon(",1)[1].split("async function armPokemonMarketClock",1)[0]
+        helper="function findTradePokemon("+helper
+        helper=helper.replace("places:PokemonPlace[],token:string","places,token").replace("value:string","value")
+        script=helper+"""
+const assert = require('node:assert/strict');
+const roster=[{slot:2,id:782,name:'Jangmo O'},{slot:3,id:866,name:'Mr Rime'}];
+for(const name of ['Jangmo O','jangmo-o','JANGMO O','jangmoo','#782']) assert.equal(findTradePokemon(roster,name).slot,2);
+assert.equal(findTradePokemon(roster,'mr rime').slot,3);
+assert.equal(findTradePokemon(roster,'jangmo'),undefined);
+"""
+        subprocess.run(["node","-e",script],check=True)
+
 if __name__ == "__main__":
     unittest.main()

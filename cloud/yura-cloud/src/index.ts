@@ -1477,8 +1477,9 @@ async function handlePokemonTradeCommand(env:Env,event:TwitchChatEvent,key:strin
   }
   await processPokemonTrades(env);
   if(key==="pokesell"){
-    if(parts.length!==4){await say("użyj: !pokesell @nick [pokemon] [kwota]");return;}
-    const price=parsePrice(parts[3]);
+    if(parts.length<4){await say("użyj: !pokesell @nick [pokemon] [kwota]");return;}
+    const pokemonName=parts.slice(2,-1).join(" ");
+    const price=parsePrice(parts[parts.length-1]);
     if(!Number.isSafeInteger(price)||price<POKEMON_TRADE_MIN_PRICE){await say("❌ minimalna dopłata wynosi 10 000 YURA.");return;}
     if(price>1000000000){await say("❌ maksymalna dopłata wynosi 1 000 000 000 YURA.");return;}
     const target=norm(parts[1]);
@@ -1493,8 +1494,8 @@ async function handlePokemonTradeCommand(env:Env,event:TwitchChatEvent,key:strin
     ]);
     if(!seller||!buyer){await say("❌ obaj trenerzy muszą posiadać Pokémona.");return;}
     if(norm(seller.login)!==login||norm(buyer.login)!==target){await say("❌ zapisany nick trenera jest nieaktualny.");return;}
-    const offered=findTradePokemon(sp.owned,parts[2]);
-    if(!offered){await say("❌ nie posiadasz Pokémona "+parts[2]+".");return;}
+    const offered=findTradePokemon(sp.owned,pokemonName);
+    if(!offered){await say("❌ nie posiadasz Pokémona "+pokemonName+".");return;}
     const at=nowIso(),expiry=new Date(Date.now()+POKEMON_TRADE_TTL_MS).toISOString();
     try{
       await env.DB.prepare("INSERT INTO pokemon_trade_offers(id,seller_user_id,buyer_user_id,seller_login,buyer_login,seller_pokemon_id,seller_pokemon_name,buyer_pokemon_id,buyer_pokemon_name,price,status,created_at_utc,expires_at_utc,seller_slot,buyer_slot) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'pending',?11,?12,?13,1)")
@@ -1508,14 +1509,15 @@ async function handlePokemonTradeCommand(env:Env,event:TwitchChatEvent,key:strin
     return;
   }
   if(key==="pokeaccept"){
-    if(parts.length!==3){await say("użyj: !pokeaccept [pokemon] [kwota]");return;}
+    if(parts.length<3){await say("użyj: !pokeaccept [pokemon] [kwota]");return;}
+    const pokemonName=parts.slice(1,-1).join(" ");
     const offer=await env.DB.prepare("SELECT * FROM pokemon_trade_offers WHERE buyer_user_id=?1 AND status='pending' AND (finalize_at_utc IS NOT NULL OR expires_at_utc>?2) LIMIT 1").bind(id,nowIso()).first<any>();
     if(!offer){await say("❌ nie masz aktywnej oferty wymiany.");return;}
     if(offer.finalize_at_utc){await say("❌ wymiana została już zaakceptowana.");return;}
-    const price=parsePrice(parts[2]);
+    const price=parsePrice(parts[parts.length-1]);
     if(price!==Number(offer.price)){await say("❌ cena oferty wynosi "+tradeMoney(offer.price)+" YURA.");return;}
-    const places=await getPokemonPlaces(env,id),wanted=findTradePokemon(places.owned,parts[1]);
-    if(!wanted){await say("❌ nie posiadasz Pokémona "+parts[1]+".");return;}
+    const places=await getPokemonPlaces(env,id),wanted=findTradePokemon(places.owned,pokemonName);
+    if(!wanted){await say("❌ nie posiadasz Pokémona "+pokemonName+".");return;}
     const account=await getAccount(env,login);
     if(!account||account.points<price){await say("❌ wymagane: "+tradeMoney(price)+" YURA • Posiadasz: "+tradeMoney(account?.points||0)+" YURA.");return;}
     const now=nowIso(),finalAt=new Date(Date.now()+POKEMON_TRADE_CONFIRM_MS).toISOString();
@@ -1901,16 +1903,15 @@ async function handleCommand(env: Env, event: TwitchChatEvent) {
     return;
   }
   if (key === "pokeroll") {
-    if(parts.length>2){await sendChat(env,`@${display} użyj !pokeroll [nazwa Pokémona] (5 000 YURA).`);return;}
     const places=await getPokemonPlaces(env,String(event.chatter_user_id||''));
     if(!places.unlocked){await sendChat(env,`@${display} najpierw użyj !pokemon — pierwszy Pokémon jest za darmo.`);return;}
-    const target=parts[1] ? norm(parts[1]).replace(/-/g,' ') : '';
+    const target=parts.slice(1).join(' ').trim();
     if(places.unlocked>1 && !target){
       await sendChat(env,`@${display} masz ${places.unlocked} odblokowanych miejsc. Podaj nazwę posiadanego Pokémona, np. !pokeroll charizard (!pokeslots pokaże kolekcję).`);return;
     }
-    const selected=target ? places.owned.find(p=>norm(p.name).replace(/-/g,' ')===target) : null;
+    const selected=target ? findTradePokemon(places.owned,target) : null;
     if(target && !selected){
-      await sendChat(env,`@${display} nie masz Pokémona ${parts[1]}. Użyj !pokeslots, aby sprawdzić kolekcję.`);return;
+      await sendChat(env,`@${display} nie masz Pokémona ${target}. Użyj !pokeslots, aby sprawdzić kolekcję.`);return;
     }
     const openSlot=Array.from({length:places.unlocked},(_,i)=>i+1).find(n=>!places.owned.some(x=>x.slot===n));
     if(openSlot && (selected || places.unlocked===1)){
