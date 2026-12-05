@@ -118,5 +118,96 @@ class MarketSafety(unittest.TestCase):
               VALUES('trade-2','303','202','third','senviasty',25,'Pikachu',
                      6,'Charizard',10000,'pending',?,?)""",(iso(),iso(5)))
 
+class SlotMarketSafety(unittest.TestCase):
+    def setUp(self):
+        self.db=sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self.db.executescript(BASE)
+        for uid,login,species,name in (("101","humi",94,"Gengar"),("202","senviasty",6,"Charizard")):
+            self.db.execute("INSERT INTO pokemon_profiles VALUES(?,?,'pokemon',?,?,?)",(uid,login,species,name,iso()))
+            self.db.execute("INSERT INTO accounts VALUES(?,?,?,?,?)",(login,uid,login,100000,iso()))
+        for name in ("0013_pokemon_market.sql","0014_pokemon_slots.sql","0015_pokemon_slot_auto_draw.sql","0021_pokemon_slot_market.sql"):
+            self.db.executescript((MIGRATION.parent/name).read_text(encoding="utf-8"))
+        for uid,login,species,name in (("101","humi",25,"Pikachu"),("202","senviasty",133,"Eevee")):
+            self.db.execute("INSERT INTO pokemon_slot_unlocks(twitch_user_id,slot,login,event_id,price,created_at_utc,pokemon_id,pokemon_name) VALUES(?,2,?,?,30000,?,?,?)",(uid,login,"unlock-"+uid,iso(),species,name))
+        self.db.execute("DELETE FROM transactions")
+    def roster(self,uid):
+        return dict(self.db.execute("SELECT 1,pokemon_id FROM pokemon_profiles WHERE twitch_user_id=? UNION ALL SELECT slot,pokemon_id FROM pokemon_extra_roster WHERE twitch_user_id=? ORDER BY 1",(uid,uid)))
+    def balances(self):
+        return tuple(self.db.execute("SELECT points FROM accounts ORDER BY login"))
+    def reservations(self):
+        return self.db.execute("SELECT COUNT(*) FROM pokemon_trade_reservations").fetchone()[0]
+    def offer(self,s=1,price=10000,expires=5):
+        a=self.roster("101")[s]
+        self.db.execute("""INSERT INTO pokemon_trade_offers(id,seller_user_id,buyer_user_id,seller_login,buyer_login,seller_pokemon_id,seller_pokemon_name,buyer_pokemon_id,buyer_pokemon_name,price,created_at_utc,expires_at_utc,seller_slot,buyer_slot)
+          VALUES('trade','101','202','humi','senviasty',?,?,6,'Charizard',?,?,?,?,1)""",(a,str(a),price,iso(),iso(expires),s))
+    def confirm(self,b=1,price=10000):
+        c=self.roster("202")[b]
+        return self.db.execute("UPDATE pokemon_trade_offers SET buyer_pokemon_id=?,buyer_pokemon_name=?,buyer_slot=?,finalize_at_utc=? WHERE id='trade' AND status='pending' AND finalize_at_utc IS NULL AND expires_at_utc>? AND price=? RETURNING id",(c,str(c),b,iso(1),iso(),price)).fetchone()
+    def settle(self):
+        return self.db.execute("UPDATE pokemon_trade_offers SET status='accepted',responded_at_utc=? WHERE id='trade' AND status='pending' RETURNING id",(iso(),)).fetchone()
+    def due(self):
+        self.db.execute("UPDATE pokemon_trade_offers SET finalize_at_utc=? WHERE id='trade'",(iso(-1),))
+    def test_all_slot_combinations_and_no_double_charge(self):
+        for s,b in ((1,1),(1,2),(2,1),(2,2)):
+            with self.subTest(s=s,b=b):
+                self.db.execute("SAVEPOINT scenario")
+                a=self.roster("101");c=self.roster("202")
+                self.offer(s)
+                self.assertEqual(self.confirm(b),("trade",))
+                self.assertEqual(self.balances(),((70000,),(70000,)))
+                self.assertEqual(self.reservations(),1)
+                with self.assertRaisesRegex(sqlite3.IntegrityError,"not_due"):
+                    self.settle()
+                self.due()
+                self.assertEqual(self.settle(),("trade",))
+                a[s],c[b]=c[b],a[s]
+                self.assertEqual(self.roster("101"),a)
+                self.assertEqual(self.roster("202"),c)
+                self.assertEqual(self.balances(),((80000,),(60000,)))
+                self.assertEqual(self.reservations(),0)
+                self.assertIsNone(self.settle())
+                self.assertEqual(self.db.execute("SELECT COUNT(*) FROM transactions").fetchone()[0],2)
+                self.assertEqual(self.db.execute("SELECT COUNT(*) FROM pokemon_trade_history").fetchone()[0],2)
+                self.db.execute("ROLLBACK TO scenario")
+                self.db.execute("RELEASE scenario")
+    def test_wrong_price_and_minimum(self):
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.offer(price=0)
+        self.offer()
+        self.assertIsNone(self.confirm(price=9999))
+        self.assertEqual(self.reservations(),0)
+        self.assertEqual(self.confirm(),("trade",))
+    def test_cancel_releases_funds_without_transfer(self):
+        self.offer(2)
+        self.confirm(2)
+        before=(self.roster("101"),self.roster("202"),self.balances())
+        with self.assertRaisesRegex(sqlite3.IntegrityError,"pokemon_trade_funds_reserved"):
+            self.db.execute("UPDATE accounts SET points=9999 WHERE login='senviasty'")
+        self.db.execute("UPDATE pokemon_trade_offers SET status='cancelled' WHERE id='trade'")
+        self.assertEqual(self.reservations(),0)
+        self.assertEqual((self.roster("101"),self.roster("202"),self.balances()),before)
+        self.assertIsNone(self.settle())
+        self.db.execute("UPDATE accounts SET points=9999 WHERE login='senviasty'")
+    def test_insufficient_funds_and_expiry(self):
+        self.offer()
+        self.db.execute("UPDATE accounts SET points=9999 WHERE login='senviasty'")
+        with self.assertRaisesRegex(sqlite3.IntegrityError,"insufficient_funds"):
+            self.confirm()
+        self.assertEqual(self.reservations(),0)
+        self.db.execute("UPDATE pokemon_trade_offers SET expires_at_utc=? WHERE id='trade'",(iso(-1),))
+        self.assertIsNone(self.confirm())
+    def test_stale_species_rolls_back_settlement(self):
+        self.offer(2)
+        self.confirm(2)
+        self.db.execute("UPDATE pokemon_extra_roster SET pokemon_id=7 WHERE twitch_user_id='101' AND slot=2")
+        self.due()
+        before=(self.roster("101"),self.roster("202"),self.balances())
+        with self.assertRaisesRegex(sqlite3.IntegrityError,"seller_changed"):
+            self.settle()
+        self.assertEqual((self.roster("101"),self.roster("202"),self.balances()),before)
+        self.assertEqual(self.reservations(),1)
+
 if __name__ == "__main__":
     unittest.main()

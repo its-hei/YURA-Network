@@ -589,7 +589,6 @@ function defaultCommandSettings(env: Env): CommandSettings {
     pokesell: { enabled:true, alwaysOnline:true, streamOn:true, aliases:"!pokesell", permission:"EVERYONE", userCooldown:0, globalCooldown:1 },
     pokeaccept: { enabled:true, alwaysOnline:true, streamOn:true, aliases:"!pokeaccept", permission:"EVERYONE", userCooldown:0, globalCooldown:1 },
     pokecancel: { enabled:true, alwaysOnline:true, streamOn:true, aliases:"!pokecancel", permission:"EVERYONE", userCooldown:0, globalCooldown:1 },
-    pokedecline: { enabled:true, alwaysOnline:true, streamOn:true, aliases:"!pokedecline", permission:"EVERYONE", userCooldown:0, globalCooldown:1 },
     top: { enabled:true, alwaysOnline:false, streamOn:true, aliases:"!top,!toppoints", permission:"EVERYONE", userCooldown:0, globalCooldown:0 },
     accountage: { enabled:true, alwaysOnline:false, streamOn:true, aliases:"!accountage", permission:"EVERYONE", userCooldown:15, globalCooldown:5 },
     followage: { enabled:true, alwaysOnline:false, streamOn:true, aliases:"!followage", permission:"EVERYONE", userCooldown:15, globalCooldown:5 },
@@ -712,7 +711,8 @@ function commandUsageForSuggestion(key: string, cfg: CommandConfig) {
   if (key === "pokeroll") return `${primary} [nazwa Pokémona] (5 000 YURA)`;
   if (key === "pokeslots") return `${primary} (kolekcja i ceny miejsc)`;
   if (key === "pokebuy") return `${primary} (kup następne miejsce)`;
-  if (key === "pokesell") return `${primary} @nick <min. 10000 YURA>`;
+  if (key === "pokesell") return `${primary} @nick <pokemon> <kwota min. 10000>`;
+  if (key === "pokeaccept") return `${primary} <pokemon> <kwota oferty>`;
   if (key === "watchtime") return `${primary} [@nick]`;
   if (key === "add") return `${primary} @nick <liczba> lub ${primary} all <liczba>`;
   if (key === "remove") return `${primary} @nick <liczba>`;
@@ -720,7 +720,7 @@ function commandUsageForSuggestion(key: string, cfg: CommandConfig) {
 }
 
 function findYuraPointsCommandSuggestion(cmd: string, settings: CommandSettings, masterEnabled = true) {
-  const keys = ["points","gamble","pokemon","pokeroll","pokeslots","pokebuy","pokesell","pokeaccept","pokecancel","pokedecline","top","watchtime","add","remove"];
+  const keys = ["points","gamble","pokemon","pokeroll","pokeslots","pokebuy","pokesell","pokeaccept","pokecancel","top","watchtime","add","remove"];
   if (!cmd.startsWith("!") || cmd.length < 4) return "";
   let best = "";
   let bestDistance = Number.POSITIVE_INFINITY;
@@ -910,11 +910,26 @@ export class RaffleClock {
     await this.state.storage.setAlarm(Math.max(Date.now()+1000,nextRaffleAlarm(current)));
   }
   async fetch(request:Request) {
+    if(request.method==="POST"&&new URL(request.url).pathname==="/market-rearm"){
+      await this.state.storage.put("pokemon-market",true);
+      await measureUsage(this.env,"POKEMON MARKET",0,env=>this.rearmMarket(env));
+      return new Response("ok");
+    }
     if(request.method!=="POST"||new URL(request.url).pathname!=="/rearm") return new Response("not found",{status:404});
     await measureUsage(this.env,"RAFFLE CLOCK",0,env=>this.rearm(env));
     return new Response("ok");
   }
+  private async rearmMarket(env:Env=this.env){
+    const row=await env.DB.prepare("SELECT MIN(COALESCE(finalize_at_utc,expires_at_utc)) AS due FROM pokemon_trade_offers WHERE status='pending'").first<{due:string|null}>();
+    if(row?.due)await this.state.storage.setAlarm(Math.max(Date.now()+100,Date.parse(row.due)));
+  }
   async alarm() {
+    if(await this.state.storage.get<boolean>("pokemon-market")){
+      await measureUsage(this.env,"POKEMON MARKET",0,async env=>{
+        try{await processPokemonTrades(env);}finally{await this.rearmMarket(env);}
+      });
+      return;
+    }
     await measureUsage(this.env,"RAFFLE CLOCK",0,async env=>{
     const current=await getYuraRaffleState(env);
     if(!current?.active || !(current.mode==="single" || current.mode==="multi" || current.mode==="jackpot")) return;
@@ -1408,101 +1423,116 @@ async function rerollPokemonForChat(env:Env,event:TwitchChatEvent) {
 
 const POKEMON_TRADE_MIN_PRICE=10000;
 const POKEMON_TRADE_TTL_MS=300000;
-
-async function expirePokemonTrades(env:Env):Promise<void> {
-  await env.DB.prepare("UPDATE pokemon_trade_offers SET status='expired',responded_at_utc=?1 WHERE status='pending' AND expires_at_utc<=?1")
-    .bind(nowIso()).run();
+const POKEMON_TRADE_CONFIRM_MS=15000;
+const tradeMoney=(value:number)=>value.toLocaleString("pl-PL");
+function findTradePokemon(places:PokemonPlace[],token:string) {
+  const key=(value:string)=>String(value||"").toLowerCase().trim().replace(/[\s-]+/g,"");
+  return places.find(p=>/^#\d+$/.test(token)?p.id===Number(token.slice(1)):key(p.name)===key(token));
+}
+async function armPokemonMarketClock(env:Env) {
+  if(!env.RAFFLE_CLOCK)return;
+  try {
+    const stub=env.RAFFLE_CLOCK.get(env.RAFFLE_CLOCK.idFromName("pokemon-market"));
+    const response=await stub.fetch("https://raffle-clock.internal/market-rearm",{method:"POST"});
+    if(!response.ok)throw new Error("market clock HTTP "+response.status);
+  }catch(e){console.warn("Pokemon market clock arm failed; cron recovery enabled",String(e));}
+}
+async function processPokemonTrades(env:Env):Promise<void> {
+  const now=nowIso();
+  const expired=await env.DB.prepare("UPDATE pokemon_trade_offers SET status='expired',responded_at_utc=?1 WHERE status='pending' AND finalize_at_utc IS NULL AND expires_at_utc<=?1 RETURNING seller_login,buyer_login").bind(now).all<any>();
+  for(const t of expired.results||[]) {
+    try{await sendChat(env,"⌛ Oferta wymiany pomiędzy @"+t.seller_login+" a @"+t.buyer_login+" wygasła.");}catch(e){console.warn("Market expiry notice",String(e));}
+  }
+  const due=await env.DB.prepare("SELECT id FROM pokemon_trade_offers WHERE status='pending' AND finalize_at_utc<=?1 ORDER BY finalize_at_utc LIMIT 25").bind(now).all<{id:string}>();
+  for(const row of due.results||[]){
+    let paid:any=null;
+    try{
+      paid=await env.DB.prepare("UPDATE pokemon_trade_offers SET status='accepted',responded_at_utc=?1 WHERE id=?2 AND status='pending' AND finalize_at_utc<=?1 RETURNING seller_login,buyer_login,seller_pokemon_name,buyer_pokemon_name,price")
+        .bind(now,row.id).first<any>();
+    }catch(e){
+      const reason=String((e as Error)?.message||e);
+      if(!/seller_changed|buyer_changed|insufficient_funds|seller_account_missing|pokemon_changed|species_taken|missing_reservation|UNIQUE constraint/i.test(reason))throw e;
+      const failed=await env.DB.prepare("UPDATE pokemon_trade_offers SET status='cancelled',responded_at_utc=?1 WHERE id=?2 AND status='pending' RETURNING seller_login,buyer_login").bind(nowIso(),row.id).first<any>();
+      if(failed)try{await sendChat(env,"❌ Wymiana pomiędzy @"+failed.seller_login+" a @"+failed.buyer_login+" nie powiodła się • Pokémony i punkty bez zmian.");}catch(e){console.warn("Market failure notice",String(e));}
+    }
+    if(paid)try{await sendChat(env,"✅ Wymiana zakończona! • @"+paid.seller_login+" otrzymał "+formatPokemonName(paid.buyer_pokemon_name)+" + "+tradeMoney(paid.price)+" YURA • @"+paid.buyer_login+" otrzymał "+formatPokemonName(paid.seller_pokemon_name)+".");}catch(e){console.warn("Market completion notice",String(e));}
+  }
 }
 async function hasOpenPokemonTrade(env:Env,userId:string):Promise<boolean>{
-  return !!await env.DB.prepare("SELECT 1 x FROM pokemon_trade_offers WHERE status='pending' AND expires_at_utc>?1 AND (seller_user_id=?2 OR buyer_user_id=?2) LIMIT 1")
+  return !!await env.DB.prepare("SELECT 1 x FROM pokemon_trade_offers WHERE status='pending' AND (finalize_at_utc IS NOT NULL OR expires_at_utc>?1) AND (seller_user_id=?2 OR buyer_user_id=?2) LIMIT 1")
     .bind(nowIso(),userId).first<any>();
 }
 async function handlePokemonTradeCommand(env:Env,event:TwitchChatEvent,key:string,parts:string[],display:string):Promise<void>{
-  const id=String(event.chatter_user_id||'').trim(),login=norm(event.chatter_user_login);
-  if(!/^[0-9]+$/.test(id)||!login||knownBotLogin(login))return;
-  await expirePokemonTrades(env);
-  const money=(value:number)=>value.toLocaleString("pl-PL");
-  if(key==="pokesell"){
-    const price=Number(parts[2]||0);
-    if(parts.length!==3||!/^[0-9]+$/.test(parts[2])||!Number.isSafeInteger(price)||price<POKEMON_TRADE_MIN_PRICE||price>1000000000){
-      await sendChat(env,"@"+display+" użyj !pokesell @nick 10000 (min. 10 000 YURA, 5 minut).");return;
-    }
-    const target=norm(parts[1]||"");
-    if(!/^[a-z0-9_]{2,25}$/.test(target)||target===login||knownBotLogin(target)){
-      await sendChat(env,"@"+display+" podaj prawidłowego innego trenera.");return;
-    }
-    const user=await twitchUserByLogin(env,target),buyerId=String(user?.id||"");
-    if(!/^[0-9]+$/.test(buyerId)||buyerId===id){
-      await sendChat(env,"@"+display+" nie odnaleziono trenera @"+target+" na Twitchu.");return;
-    }
-    const [seller,buyer]=await Promise.all([
-      env.DB.prepare("SELECT login,pokemon_id,pokemon_name FROM pokemon_profiles WHERE twitch_user_id=?1").bind(id).first<any>(),
-      env.DB.prepare("SELECT login,pokemon_id,pokemon_name FROM pokemon_profiles WHERE twitch_user_id=?1").bind(buyerId).first<any>()
-    ]);
-    if(!seller||!buyer){
-      await sendChat(env,"@"+display+" oboje musicie już mieć po jednym Pokémonie (!pokemon).");return;
-    }
-    if(norm(String(buyer.login))!==target||norm(String(seller.login))!==login){
-      await sendChat(env,"@"+display+" zapisany nick trenera jest nieaktualny; wymiana zablokowana dla bezpieczeństwa.");return;
-    }
-    const at=nowIso(),expiry=new Date(Date.now()+POKEMON_TRADE_TTL_MS).toISOString();
-    try{
-      await env.DB.prepare("INSERT INTO pokemon_trade_offers (id,seller_user_id,buyer_user_id,seller_login,buyer_login,seller_pokemon_id,seller_pokemon_name,buyer_pokemon_id,buyer_pokemon_name,price,status,created_at_utc,expires_at_utc) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'pending',?11,?12)")
-        .bind(crypto.randomUUID(),id,buyerId,login,target,Number(seller.pokemon_id),String(seller.pokemon_name),
-          Number(buyer.pokemon_id),String(buyer.pokemon_name),price,at,expiry).run();
-    }catch{
-      await sendChat(env,"@"+display+" ktoś uczestniczy już w aktywnej ofercie. !pokecancel lub poczekaj do 5 minut.");return;
-    }
-    await sendChat(env,"🤝 @"+display+" oferuje @"+target+" "+formatPokemonName(String(seller.pokemon_name))+
-      " za "+formatPokemonName(String(buyer.pokemon_name))+" + "+money(price)+" YURA. @"+target+
-      ": !pokeaccept w 5 minut. Anuluj: !pokecancel; odrzuć: !pokedecline.");
+  const id=String(event.chatter_user_id||"").trim(),login=norm(event.chatter_user_login);
+  if(!/^\d+$/.test(id)||!login||knownBotLogin(login)||id===env.TWITCH_BOT_USER_ID)return;
+  const say=(msg:string)=>sendChat(env,"@"+display+" "+msg);
+  const parsePrice=(token:string)=>/^\d+$/.test(token||"")?Number(token):NaN;
+  if(key==="pokecancel"){
+    if(parts.length!==1){await say("użyj: !pokecancel");return;}
+    const now=nowIso();
+    const cancelled=await env.DB.prepare("UPDATE pokemon_trade_offers SET status='cancelled',responded_at_utc=?1 WHERE status='pending' AND (seller_user_id=?2 OR buyer_user_id=?2) AND ((finalize_at_utc IS NULL AND expires_at_utc>?1) OR finalize_at_utc>?1) RETURNING seller_login,buyer_login").bind(now,id).first<any>();
+    if(!cancelled){await say("❌ nie masz aktywnej wymiany do anulowania.");return;}
+    await sendChat(env,"❌ @"+display+" anulował wymianę z @"+(norm(cancelled.seller_login)===login?cancelled.buyer_login:cancelled.seller_login)+" • Pokémony i punkty bez zmian.");
     return;
   }
-  if(parts.length!==1){
-    await sendChat(env,"@"+display+" wpisz !pokeaccept, !pokecancel lub !pokedecline bez argumentów.");return;
-  }
-  if(key==="pokecancel"||key==="pokedecline"){
-    const seller=key==="pokecancel";
-    const column=seller?"seller_user_id":"buyer_user_id";
-    const offer=await env.DB.prepare("SELECT id FROM pokemon_trade_offers WHERE status='pending' AND "+column+"=?1 AND expires_at_utc>?2 LIMIT 1")
-      .bind(id,nowIso()).first<any>();
-    if(!offer){await sendChat(env,"@"+display+" brak aktywnej oferty.");return;}
-    const changed=await env.DB.prepare("UPDATE pokemon_trade_offers SET status=?1,responded_at_utc=?2 WHERE id=?3 AND status='pending' AND expires_at_utc>?2")
-      .bind(seller?"cancelled":"declined",nowIso(),String(offer.id)).run();
-    if(Number(changed.meta?.changes||0)===1)
-      await sendChat(env,"🤝 @"+display+" "+(seller?"anulował":"odrzucił")+" wymianę. Pokémony i punkty bez zmian.");
+  await processPokemonTrades(env);
+  if(key==="pokesell"){
+    if(parts.length!==4){await say("użyj: !pokesell @nick [pokemon] [kwota]");return;}
+    const price=parsePrice(parts[3]);
+    if(!Number.isSafeInteger(price)||price<POKEMON_TRADE_MIN_PRICE){await say("❌ minimalna dopłata wynosi 10 000 YURA.");return;}
+    if(price>1000000000){await say("❌ maksymalna dopłata wynosi 1 000 000 000 YURA.");return;}
+    const target=norm(parts[1]);
+    if(target===login){await say("❌ nie możesz wymieniać się z samym sobą.");return;}
+    if(!/^[a-z0-9_]{2,25}$/.test(target)||knownBotLogin(target)){await say("❌ podaj prawidłowego trenera.");return;}
+    const user=await twitchUserByLogin(env,target),buyerId=String(user?.id||"");
+    if(!/^\d+$/.test(buyerId)||buyerId===id){await say("❌ nie znaleziono trenera @"+target+".");return;}
+    const [seller,buyer,sp]=await Promise.all([
+      env.DB.prepare("SELECT login FROM pokemon_profiles WHERE twitch_user_id=?1").bind(id).first<any>(),
+      env.DB.prepare("SELECT login,pokemon_id,pokemon_name FROM pokemon_profiles WHERE twitch_user_id=?1").bind(buyerId).first<any>(),
+      getPokemonPlaces(env,id)
+    ]);
+    if(!seller||!buyer){await say("❌ obaj trenerzy muszą posiadać Pokémona.");return;}
+    if(norm(seller.login)!==login||norm(buyer.login)!==target){await say("❌ zapisany nick trenera jest nieaktualny.");return;}
+    const offered=findTradePokemon(sp.owned,parts[2]);
+    if(!offered){await say("❌ nie posiadasz Pokémona "+parts[2]+".");return;}
+    const at=nowIso(),expiry=new Date(Date.now()+POKEMON_TRADE_TTL_MS).toISOString();
+    try{
+      await env.DB.prepare("INSERT INTO pokemon_trade_offers(id,seller_user_id,buyer_user_id,seller_login,buyer_login,seller_pokemon_id,seller_pokemon_name,buyer_pokemon_id,buyer_pokemon_name,price,status,created_at_utc,expires_at_utc,seller_slot,buyer_slot) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'pending',?11,?12,?13,1)")
+        .bind(crypto.randomUUID(),id,buyerId,login,target,offered.id,offered.name,Number(buyer.pokemon_id),String(buyer.pokemon_name),price,at,expiry,offered.slot).run();
+    }catch(e){
+      if(!/participant_busy|UNIQUE constraint/i.test(String(e)))throw e;
+      await say("❌ jeden z trenerów uczestniczy już w wymianie.");return;
+    }
+    await armPokemonMarketClock(env);
+    await sendChat(env,"🤝 @"+display+" oferuje @"+target+" "+offered.name+" za Pokémona + "+tradeMoney(price)+" YURA • Akceptuj: !pokeaccept [pokemon] "+price+" • Oferta ważna 5 minut.");
     return;
   }
   if(key==="pokeaccept"){
-    const now=nowIso();
-    const offer=await env.DB.prepare("SELECT * FROM pokemon_trade_offers WHERE buyer_user_id=?1 AND status='pending' AND expires_at_utc>?2 LIMIT 1")
-      .bind(id,now).first<any>();
-    if(!offer){await sendChat(env,"@"+display+" nie masz aktywnej oferty; oferty wygasają po 5 minutach.");return;}
+    if(parts.length!==3){await say("użyj: !pokeaccept [pokemon] [kwota]");return;}
+    const offer=await env.DB.prepare("SELECT * FROM pokemon_trade_offers WHERE buyer_user_id=?1 AND status='pending' AND (finalize_at_utc IS NOT NULL OR expires_at_utc>?2) LIMIT 1").bind(id,nowIso()).first<any>();
+    if(!offer){await say("❌ nie masz aktywnej oferty wymiany.");return;}
+    if(offer.finalize_at_utc){await say("❌ wymiana została już zaakceptowana.");return;}
+    const price=parsePrice(parts[2]);
+    if(price!==Number(offer.price)){await say("❌ cena oferty wynosi "+tradeMoney(offer.price)+" YURA.");return;}
+    const places=await getPokemonPlaces(env,id),wanted=findTradePokemon(places.owned,parts[1]);
+    if(!wanted){await say("❌ nie posiadasz Pokémona "+parts[1]+".");return;}
     const account=await getAccount(env,login);
-    if(!account||account.points<Number(offer.price)){
-      await sendChat(env,"@"+display+" potrzebujesz "+money(Number(offer.price))+" YURA; masz "+money(Number(account?.points||0))+".");return;
-    }
+    if(!account||account.points<price){await say("❌ wymagane: "+tradeMoney(price)+" YURA • Posiadasz: "+tradeMoney(account?.points||0)+" YURA.");return;}
+    const now=nowIso(),finalAt=new Date(Date.now()+POKEMON_TRADE_CONFIRM_MS).toISOString();
     try{
-      // SQLite trigger executes both profile swaps and the point transfer atomically.
-      const result=await env.DB.prepare("UPDATE pokemon_trade_offers SET status='accepted',responded_at_utc=?1 WHERE id=?2 AND buyer_user_id=?3 AND status='pending' AND expires_at_utc>?1")
-        .bind(now,String(offer.id),id).run();
-      if(Number(result.meta?.changes||0)!==1){
-        await sendChat(env,"@"+display+" oferta została już zakończona lub wygasła. Nic nie pobrano.");return;
-      }
-    }catch(error:any){
-      const reason=String(error?.message||"");
-      await sendChat(env,"@"+display+" "+(reason.includes("insufficient_funds")?"za mało punktów.":
-        reason.includes("_changed")?"Pokémon któregoś z trenerów się zmienił.":
-        reason.includes("expired")?"oferta wygasła.":"nie można bezpiecznie wykonać wymiany.")+
-        " Żadna część transakcji nie została wykonana.");
-      return;
+      const changed=await env.DB.prepare("UPDATE pokemon_trade_offers SET buyer_pokemon_id=?1,buyer_pokemon_name=?2,buyer_slot=?3,finalize_at_utc=?4 WHERE id=?5 AND buyer_user_id=?6 AND status='pending' AND finalize_at_utc IS NULL AND expires_at_utc>?7 AND price=?8 RETURNING id")
+        .bind(wanted.id,wanted.name,wanted.slot,finalAt,offer.id,id,now,price).first<{id:string}>();
+      if(!changed){await say("❌ oferta wygasła lub została już zaakceptowana.");return;}
+    }catch(e){
+      const reason=String(e);
+      if(!/insufficient_funds|seller_changed|buyer_changed|expired|not_pending|UNIQUE constraint/i.test(reason))throw e;
+      await say("❌ nie można zaakceptować wymiany • Pokémony i punkty bez zmian.");return;
     }
-    await sendChat(env,"✅ @"+display+" otrzymuje "+formatPokemonName(String(offer.seller_pokemon_name))+
-      " za "+formatPokemonName(String(offer.buyer_pokemon_name))+" i "+money(Number(offer.price))+
-      " YURA. @"+String(offer.seller_login)+" otrzymuje "+formatPokemonName(String(offer.buyer_pokemon_name))+
-      " + "+money(Number(offer.price))+" YURA.");
+    await armPokemonMarketClock(env);
+    await sendChat(env,"🤝 @"+offer.seller_login+" otrzyma "+wanted.name+" + "+tradeMoney(price)+" YURA • @"+display+" otrzyma "+formatPokemonName(offer.seller_pokemon_name)+" • Finalizacja za 15 sekund • Anuluj: !pokecancel");
   }
 }
+
 // Completed trades are retained in pokemon_trade_offers; never expose pending or rejected offers here.
 async function apiPokemonMarketHistory(env:Env):Promise<Response>{
   const trades=await env.DB.prepare(
@@ -1517,13 +1547,13 @@ async function apiPokemonMarketHistory(env:Env):Promise<Response>{
 }
 
 async function apiPokemonMarket(env:Env):Promise<Response>{
-  const offers=await env.DB.prepare("SELECT seller_login,buyer_login,seller_pokemon_id,seller_pokemon_name,buyer_pokemon_id,buyer_pokemon_name,price,created_at_utc,expires_at_utc FROM pokemon_trade_offers WHERE status='pending' AND expires_at_utc>?1 ORDER BY expires_at_utc ASC LIMIT 100")
+  const offers=await env.DB.prepare("SELECT seller_login,buyer_login,seller_pokemon_id,seller_pokemon_name,buyer_pokemon_id,buyer_pokemon_name,price,created_at_utc,expires_at_utc,finalize_at_utc FROM pokemon_trade_offers WHERE status='pending' AND (finalize_at_utc IS NOT NULL OR expires_at_utc>?1) ORDER BY COALESCE(finalize_at_utc,expires_at_utc) ASC LIMIT 100")
     .bind(nowIso()).all<any>();
   return json({ok:true,minPrice:10000,ttlSeconds:300,updatedAt:nowIso(),offers:(offers.results||[]).map((o:any)=>({
     seller:String(o.seller_login),buyer:String(o.buyer_login),
     pokemonId:Number(o.seller_pokemon_id),pokemonName:formatPokemonName(String(o.seller_pokemon_name)),
-    wantedPokemonId:Number(o.buyer_pokemon_id),wantedPokemonName:formatPokemonName(String(o.buyer_pokemon_name)),
-    price:Number(o.price),createdAt:String(o.created_at_utc),expiresAt:String(o.expires_at_utc)
+    wantedPokemonId:o.finalize_at_utc?Number(o.buyer_pokemon_id):null,wantedPokemonName:o.finalize_at_utc?formatPokemonName(String(o.buyer_pokemon_name)):null,
+    price:Number(o.price),createdAt:String(o.created_at_utc),expiresAt:String(o.finalize_at_utc||o.expires_at_utc),confirming:!!o.finalize_at_utc
   }))});
 }
 
@@ -1534,6 +1564,8 @@ async function handleCommand(env: Env, event: TwitchChatEvent) {
   const cmd = parts[0].toLowerCase();
   const login = norm(event.chatter_user_login);
   const display = event.chatter_user_name || login;
+  if (cmd === "!pokecancel") { await handlePokemonTradeCommand(env,event,"pokecancel",parts,display); return; }
+  if (cmd === "!pokedecline") return;
   const settings = await loadCommandSettings(env);
   const masterEnabled = await loadCommandMasterEnabled(env);
 
@@ -1826,7 +1858,7 @@ async function handleCommand(env: Env, event: TwitchChatEvent) {
     await sendChat(env, `@${display} ${target}: ${(row?.points ?? 0).toLocaleString("pl-PL")} YURA.`);
     return;
   }
-  if (key === "pokesell" || key === "pokeaccept" || key === "pokecancel" || key === "pokedecline") {
+  if (key === "pokesell" || key === "pokeaccept" || key === "pokecancel") {
     await handlePokemonTradeCommand(env,event,key,parts,display);return;
   }
   if (key === "pokemon") {
@@ -1916,7 +1948,7 @@ async function handleCommand(env: Env, event: TwitchChatEvent) {
     } else if(result.status==='insufficient') {
       await sendChat(env,`@${display} !pokeroll kosztuje 5 000 YURA. Masz: ${result.balance.toLocaleString('pl-PL')} YURA.`);
     } else if(result.status==='trade-pending') {
-      await sendChat(env,`@${display} masz otwartą wymianę. Użyj !pokecancel / !pokedecline lub poczekaj 5 minut.`);
+      await sendChat(env,`@${display} masz otwartą wymianę. Użyj !pokecancel lub poczekaj na zakończenie.`);
     } else if(result.status==='unavailable') {
       await sendChat(env,`@${display} chwilowo nie udało się wylosować Pokémona. Nie pobrano punktów.`);
     }
@@ -4305,6 +4337,7 @@ export default {
   },
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext) {
     const vipSyncAt=new Date(_controller.scheduledTime);
+    ctx.waitUntil(measureUsage(env,"POKEMON MARKET RECOVERY",0,env=>processPokemonTrades(env)).catch(e=>console.warn("Pokemon market recovery",String(e))));
     // FFXIV sources are checked once at 10:00 Europe/Warsaw (DST-aware).
     // Independent waitUntil: news outages cannot block stream/presence cron jobs.
     ctx.waitUntil(measureUsage(env,"FFXIV NEWS",0,env=>scheduleFfxivNews(env,vipSyncAt)).catch(e=>console.warn("FFXIV News:",String(e))));

@@ -476,10 +476,9 @@
     {command:'!pokeslots',usage:'!pokeslots / !pokeslot',role:'FOLLOWER',cost:'DARMOWE',description:'Obie komendy pokazują liczbę odblokowanych miejsc (max. 5), posiadane Pokémony i cenę następnego miejsca.'},
     {command:'!pokebuy',usage:'!pokebuy',role:'FOLLOWER',cost:'30K / 120K / 250K / 400K',description:'Kupuje miejsce i automatycznie losuje do niego Pokémona bez dopłaty. Gdy losowanie się nie powiedzie, zakup jest anulowany bez pobrania punktów.'},
     {command:'!pokeroll',usage:'!pokeroll [nazwa Pokémona]',role:'FOLLOWER',cost:'5 000 YURA',description:'Przy więcej niż jednym odblokowanym miejscu wymagane jest podanie nazwy, np. !pokeroll charizard. Wolne miejsce zostaje wypełnione bez utraty Charizarda; przy pełnej kolekcji zostaje on zastąpiony.'},
-    {command:'!pokesell',usage:'!pokesell @nick 10000',role:'FOLLOWER',cost:'MIN. 10 000 YURA',description:'Wystawia ofertę wymiany Pokémonów z dopłatą od kupującego. Oferta jest ważna 5 minut.'},
-    {command:'!pokeaccept',usage:'!pokeaccept',role:'FOLLOWER',cost:'WYMIANA',description:'Akceptuje otrzymaną ofertę. Pokémony są wymieniane, a kupujący przekazuje ustaloną kwotę sprzedającemu.'},
-    {command:'!pokecancel',usage:'!pokecancel',role:'EVERYONE',cost:'BEZ OPŁAT',description:'Anuluje własną aktywną ofertę wymiany bez przenoszenia Pokémonów ani punktów.'},
-    {command:'!pokedecline',usage:'!pokedecline',role:'EVERYONE',cost:'BEZ OPŁAT',description:'Odrzuca skierowaną do Ciebie ofertę bez przenoszenia Pokémonów ani punktów.'}
+    {command:'!pokesell',usage:'!pokesell @nick charizard 10000',role:'FOLLOWER',cost:'MIN. 10 000 YURA',description:'Oferuje wybranego Pokémona z dowolnego slotu w zamian za Pokémona kupującego oraz minimum 10 000 YURA. Oferta ważna 5 minut.'},
+    {command:'!pokeaccept',usage:'!pokeaccept pikachu 10000',role:'FOLLOWER',cost:'WYMIANA',description:'Wybiera Pokémona z własnej kolekcji i potwierdza identyczną cenę oferty. Wymiana następuje po 15 sekundach, chyba że jedna ze stron ją anuluje.'},
+    {command:'!pokecancel',usage:'!pokecancel',role:'EVERYONE',cost:'BEZ OPŁAT',description:'Anuluje wysłaną lub otrzymaną ofertę, również w ciągu 15 sekund od akceptacji. Pokémony i punkty pozostają bez zmian.'}
   ];
   function renderCommands() {
     if (!commandsPanel || !commandsGrid) return;
