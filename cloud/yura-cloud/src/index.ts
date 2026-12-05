@@ -4179,6 +4179,7 @@ export default {
       return typeof value==="function"?value.bind(target):value;
     }});
     try {
+    return await (async ():Promise<Response> => {
     if (req.method === "OPTIONS") return new Response(null,{status:204,headers:{"access-control-allow-origin":"*","access-control-allow-headers":"authorization,content-type"}});
     if (url.pathname === "/discord/interactions" && req.method === "POST") return discordOnboardingInteraction(req,env,ctx);
     if (url.pathname === "/api/admin/discord-self-roles" && ["GET","PUT","POST"].includes(req.method)) {
@@ -4296,6 +4297,7 @@ export default {
       return new Response("ok",{status:202});
     }
     return json({ service:"YURA Cloud", version:"3.3.102", endpoints:["/health","/api/status","/api/accounts","/api/points-reset","/api/leaderboard-revision","/api/leaderboard","/api/levels-revision","/api/levels","/api/discord-member-check","/api/command-settings","/api/discord-member-leave-settings","/api/oauth-sync","/api/community-watch-settings","/api/cloud-runtime-settings","/api/death-state","/api/dashboard","/eventsub"] });
+    })();
     } finally { nativeCtx.waitUntil(Promise.allSettled(pending).then(()=>scope.finish())); }
   },
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext) {
