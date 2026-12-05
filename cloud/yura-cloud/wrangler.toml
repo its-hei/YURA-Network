@@ -17,5 +17,9 @@ class_name = "RaffleClock"
 tag = "raffle-clock-v1"
 new_sqlite_classes = ["RaffleClock"]
 
+[[analytics_engine_datasets]]
+binding = "USAGE_METRICS"
+dataset = "yura_usage_v1"
+
 [triggers]
 crons = ["* * * * *"]

@@ -4,8 +4,11 @@ import { syncFcLinkshell,fcLinkshellStatus } from "./discord-fc-linkshell";
 import { syncDiscordAutoRoles,getDiscordAutoRoles,saveDiscordAutoRoles } from "./discord-auto-roles";
 import { ffxivNewsAdmin, scheduleFfxivNews } from "./ffxiv-news";
 
+import { usageScope,measureUsage,usageRoute } from "./usage-telemetry";
+
 interface Env {
   DB: D1Database;
+  USAGE_METRICS?: AnalyticsEngineDataset;
   RAFFLE_CLOCK?: DurableObjectNamespace;
   TWITCH_CLIENT_ID: string;
   TWITCH_CLIENT_SECRET: string;
@@ -901,23 +904,25 @@ async function armRaffleClock(env:Env) {
 }
 export class RaffleClock {
   constructor(private state:DurableObjectState, private env:Env) {}
-  private async rearm() {
-    const current=await getYuraRaffleState(this.env);
+  private async rearm(env:Env=this.env) {
+    const current=await getYuraRaffleState(env);
     if(!current?.active || !(current.mode==="single" || current.mode==="multi" || current.mode==="jackpot")) return;
     await this.state.storage.setAlarm(Math.max(Date.now()+1000,nextRaffleAlarm(current)));
   }
   async fetch(request:Request) {
     if(request.method!=="POST"||new URL(request.url).pathname!=="/rearm") return new Response("not found",{status:404});
-    await this.rearm();
+    await measureUsage(this.env,"RAFFLE CLOCK",0,env=>this.rearm(env));
     return new Response("ok");
   }
   async alarm() {
-    const current=await getYuraRaffleState(this.env);
+    await measureUsage(this.env,"RAFFLE CLOCK",0,async env=>{
+    const current=await getYuraRaffleState(env);
     if(!current?.active || !(current.mode==="single" || current.mode==="multi" || current.mode==="jackpot")) return;
     // Do not use wall-clock sleeps in the webhook. Alarm survives Worker eviction.
-    if(Date.parse(current.endsAtUtc)<=Date.now()) await finishYuraRaffleIfDue(this.env);
-    else await warnYuraRaffleIfDue(this.env);
-    await this.rearm();
+    if(Date.parse(current.endsAtUtc)<=Date.now()) await finishYuraRaffleIfDue(env);
+    else await warnYuraRaffleIfDue(env);
+    await this.rearm(env);
+    });
   }
 }
 
@@ -4164,6 +4169,16 @@ async function handleAdminOauth(req: Request, env: Env) {
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(req.url);
+    const scope=usageScope(env,usageRoute(url.pathname),1);
+    env=scope.env;
+    const nativeCtx=ctx;
+    const pending:Promise<unknown>[]=[];
+    ctx=new Proxy(nativeCtx,{get(target,key){
+      if(key==="waitUntil")return (promise:Promise<unknown>)=>{pending.push(promise);target.waitUntil(promise);};
+      const value=Reflect.get(target,key,target);
+      return typeof value==="function"?value.bind(target):value;
+    }});
+    try {
     if (req.method === "OPTIONS") return new Response(null,{status:204,headers:{"access-control-allow-origin":"*","access-control-allow-headers":"authorization,content-type"}});
     if (url.pathname === "/discord/interactions" && req.method === "POST") return discordOnboardingInteraction(req,env,ctx);
     if (url.pathname === "/api/admin/discord-self-roles" && ["GET","PUT","POST"].includes(req.method)) {
@@ -4281,30 +4296,33 @@ export default {
       return new Response("ok",{status:202});
     }
     return json({ service:"YURA Cloud", version:"3.3.102", endpoints:["/health","/api/status","/api/accounts","/api/points-reset","/api/leaderboard-revision","/api/leaderboard","/api/levels-revision","/api/levels","/api/discord-member-check","/api/command-settings","/api/discord-member-leave-settings","/api/oauth-sync","/api/community-watch-settings","/api/cloud-runtime-settings","/api/death-state","/api/dashboard","/eventsub"] });
+    } finally { nativeCtx.waitUntil(Promise.allSettled(pending).then(()=>scope.finish())); }
   },
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext) {
     const vipSyncAt=new Date(_controller.scheduledTime);
     // FFXIV sources are checked once at 10:00 Europe/Warsaw (DST-aware).
     // Independent waitUntil: news outages cannot block stream/presence cron jobs.
-    ctx.waitUntil(scheduleFfxivNews(env,vipSyncAt).catch(e=>console.warn("FFXIV News:",String(e))));
+    ctx.waitUntil(measureUsage(env,"FFXIV NEWS",0,env=>scheduleFfxivNews(env,vipSyncAt)).catch(e=>console.warn("FFXIV News:",String(e))));
     // Existing panel buttons remain event-driven; only missing-panel recovery is periodic.
     if(vipSyncAt.getUTCMinutes()%15===0)
-      ctx.waitUntil(ensureSelfRolePanel(env).catch(e=>console.warn("Self roles:",String(e))));
-    if(vipSyncAt.getUTCHours()===3 && vipSyncAt.getUTCMinutes()===0) ctx.waitUntil(syncDiscordVips(env,()=>loadDiscordTwitchVips(env)).catch(e=>console.warn("Discord VIP sync:",String(e))));
+      ctx.waitUntil(measureUsage(env,"DISCORD SELF ROLES",0,env=>ensureSelfRolePanel(env)).catch(e=>console.warn("Self roles:",String(e))));
+    if(vipSyncAt.getUTCHours()===3 && vipSyncAt.getUTCMinutes()===0) ctx.waitUntil(measureUsage(env,"DISCORD VIP SYNC",0,env=>syncDiscordVips(env,()=>loadDiscordTwitchVips(env))).catch(e=>console.warn("Discord VIP sync:",String(e))));
     // Five-minute fail-closed FC Linkshell role AND gate (XIV + FC -> FC XIV).
     // Independent of Desktop, FFXIV feeds and the once-daily Twitch VIP sync.
     if(vipSyncAt.getUTCMinutes()%5===2)
-      ctx.waitUntil(syncDiscordAutoRoles(env).catch(e=>console.warn("Discord automatic roles:",String(e))));
+      ctx.waitUntil(measureUsage(env,"DISCORD AUTO ROLES",0,env=>syncDiscordAutoRoles(env)).catch(e=>console.warn("Discord automatic roles:",String(e))));
     ctx.waitUntil((async () => {
       // Presence must run independently of failed raffle notices and EventSub
       // maintenance. Keep the existing single sample and 10-minute flush.
       const scheduledAt = new Date(_controller.scheduledTime);
+      await measureUsage(env,"VIEWER PRESENCE",0,async env=>{
       try{
         await samplePresence(env, scheduledAt.getUTCMinutes() % PRESENCE_INTERVAL_MINUTES === 0);
         if(await getMetaValue(env,"presence_last_error"))await setMeta(env,"presence_last_error","");
       }catch(e){await rememberRuntimeError(env,"presence_last_error",e);console.warn("Presence failed",safeRuntimeError(e));}
+      });
       const base = (env.CLOUD_PUBLIC_URL || "").trim();
-      if (base) {
+      if (base) await measureUsage(env,"EVENTSUB MAINTENANCE",0,async env=>{
         try {
           const status=await env.DB.prepare("SELECT key,value FROM meta WHERE key IN ('eventsub_chat_status','eventsub_last_check_utc')").all<{key:string;value:string}>();
           const meta=new Map((status.results??[]).map(x=>[x.key,x.value]));
@@ -4321,23 +4339,25 @@ export default {
             env.DB.prepare("INSERT INTO meta(key,value) VALUES('eventsub_last_error',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(safeRuntimeError(e))
           ]);}catch(diag){console.warn("EventSub diagnostic unavailable",safeRuntimeError(diag));}
         }
-      }
+      });
       // A failure in a notification must not prevent unrelated recovery work.
-      try{await warnYuraRaffleIfDue(env);}catch(e){console.warn("Raffle warning",safeRuntimeError(e));}
-      try{await finishYuraRaffleIfDue(env);}catch(e){console.warn("Raffle finish",safeRuntimeError(e));}
-      await recoverJackpots(env);
-      if (scheduledAt.getUTCMinutes() === 0) {
+      await measureUsage(env,"RAFFLE MANAGEMENT",0,async env=>{
+        try{await warnYuraRaffleIfDue(env);}catch(e){console.warn("Raffle warning",safeRuntimeError(e));}
+        try{await finishYuraRaffleIfDue(env);}catch(e){console.warn("Raffle finish",safeRuntimeError(e));}
+      });
+      await measureUsage(env,"JACKPOT RECOVERY",0,env=>recoverJackpots(env));
+      if (scheduledAt.getUTCMinutes() === 0) await measureUsage(env,"MONTHLY VIP & EXP",0,async env=>{
         // EXP writers independently initialize the monthly baseline before awarding XP.
         await ensureMonthlyLevelProgress(env);
         await attemptGrantMonthlyVip(env);
         const pending=await env.DB.prepare(`SELECT login FROM vip_permanent_awards WHERE status='pending' ORDER BY created_at_utc LIMIT 5`).all<{login:string}>();
         for (const row of pending.results||[]) await tryGrantPendingPermanentVip(env,row.login);
-      }
+      });
 
       // One automatic social job only: a combined Followers + Subs + Discord report.
       // Evaluate only on the top of each UTC hour; the report itself is guarded to once / 24h.
       if (scheduledAt.getUTCMinutes() === 0)
-        await pollCloudCommunityChanges(env);
+        await measureUsage(env,"COMMUNITY WATCH",0,env=>pollCloudCommunityChanges(env));
     })());
   }
 };

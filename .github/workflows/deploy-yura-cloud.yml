@@ -132,6 +132,9 @@ jobs:
           python3 cloud/yura-cloud/tests/test_resource_guards.py
           python3 cloud/yura-cloud/tests/test_auth_ownership.py
 
+      - name: Verify resource telemetry without external calls
+        run: node --experimental-strip-types --test cloud/yura-cloud/tests/usage-telemetry.test.mjs
+
       - name: Type-check YURA Cloud TypeScript
         working-directory: cloud/yura-cloud
         run: npx tsc --noEmit
