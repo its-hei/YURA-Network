@@ -1570,9 +1570,12 @@ async function handleCommand(env: Env, event: TwitchChatEvent) {
   await warnYuraRaffleIfDue(env);
   await finishYuraRaffleIfDue(env);
   if (cmd === "!join") {
-    if(!await viewerQualification(env,login,event.chatter_user_id))return;
+    // Automatic viewer accrual excludes the broadcaster; manual entry must not.
+    if (!login || knownBotLogin(login) || event.chatter_user_id === env.TWITCH_BOT_USER_ID) return;
     const state = await getYuraRaffleState(env);
     if (!state?.active || state.mode === "auto" || Date.parse(state.endsAtUtc) <= Date.now()) return;
+    const isBroadcaster = event.chatter_user_id === env.TWITCH_BROADCASTER_ID;
+    if (!isBroadcaster && !await viewerQualification(env,login,event.chatter_user_id)) return;
     if (state.mode === "jackpot") {
       if (!state.jackpotId || isYuraPointsBotLogin(login)) return;
       if(!await allowFollowOnlyCommand(env,event,display,"!join do Jackpot"))return;

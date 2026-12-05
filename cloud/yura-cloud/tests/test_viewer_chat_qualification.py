@@ -37,4 +37,15 @@ class Qualification(unittest.TestCase):
         self.message(1,"New")
         self.message(2,"new")
         self.assertEqual(self.count("NEW"),(2,""))
+    def test_manual_join_broadcaster_exception_does_not_change_accrual(self):
+        source=(ROOT/"src/index.ts").read_text(encoding="utf-8")
+        join=source.split('if (cmd === "!join") {',1)[1].split('if (state.mode === "jackpot")',1)[0]
+        self.assertIn('knownBotLogin(login)',join)
+        self.assertIn('event.chatter_user_id === env.TWITCH_BOT_USER_ID',join)
+        self.assertIn('const isBroadcaster = event.chatter_user_id === env.TWITCH_BROADCASTER_ID;',join)
+        self.assertIn('if (!isBroadcaster && !await viewerQualification(env,login,event.chatter_user_id)) return;',join)
+        qualification=source.split('async function viewerQualification(',1)[1].split('async function qualificationBatch(',1)[0]
+        self.assertIn('userId===env.TWITCH_BROADCASTER_ID)return null;',qualification)
+        self.assertIn('messages>=5',qualification)
+        self.assertIn('if(newMessage && await viewerQualification(env,login,event.chatter_user_id))',source)
 if __name__=="__main__": unittest.main()
