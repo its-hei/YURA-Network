@@ -99,5 +99,15 @@ class PokemonSlotsSafety(unittest.TestCase):
         self.assertEqual(self.count_audit(),1)
         self.assertEqual(self.db.execute("SELECT count(*) FROM pokemon_extra_roster").fetchone()[0],0)
 
+class PokerollBalanceReply(unittest.TestCase):
+    def test_all_successful_roll_replies_include_post_debit_balance(self):
+        source=(ROOT/"src/index.ts").read_text(encoding="utf-8")
+        extra=source.split("async function rollExtraPokemon(",1)[1].split("async function rerollPokemonForChat(",1)[0]
+        self.assertIn("env.DB.batch<{points:number}>",extra)
+        self.assertLess(extra.index("INSERT INTO pokemon_slot_rolls"),extra.index("SELECT points FROM accounts"))
+        self.assertIn("results[1]?.results?.[0]?.points",extra)
+        roll=source.split('if (key === "pokeroll") {',1)[1].split('if (key === "watchtime")',1)[0]
+        self.assertEqual(roll.count("rollBalanceText(result.balance)"),3)
+
 if __name__=="__main__":
     unittest.main()

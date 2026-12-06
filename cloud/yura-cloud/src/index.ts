@@ -1346,6 +1346,11 @@ async function buyPokemonPlace(env:Env,event:TwitchChatEvent){
     throw error;
   }
 }
+function rollBalanceText(balance:number|null|undefined):string {
+  return typeof balance==="number"&&Number.isFinite(balance)
+    ? "Saldo: "+balance.toLocaleString("pl-PL")+" YURA."
+    : "Saldo niedostępne.";
+}
 async function rollExtraPokemon(env:Env,event:TwitchChatEvent,slot:number,excludeId?:number){
   const id=String(event.chatter_user_id||''),login=norm(event.chatter_user_login);
   const eventId=String(event.message_id||'').trim();
@@ -1356,9 +1361,14 @@ async function rollExtraPokemon(env:Env,event:TwitchChatEvent,slot:number,exclud
   const chosen=await randomPokemon(env,excludeId);
   if(!chosen)return {status:'unavailable',pokemon:null};
   try{
-    await env.DB.prepare("INSERT INTO pokemon_slot_rolls(event_id,twitch_user_id,login,slot,pokemon_id,pokemon_name,price,created_at_utc) VALUES(?1,?2,?3,?4,?5,?6,5000,?7)")
-      .bind(eventId,id,login,slot,chosen.id,chosen.name,nowIso()).run();
-    return {status:'changed',pokemon:chosen};
+    // Read the actual remaining balance in the same transaction, after the debit trigger.
+    const results=await env.DB.batch<{points:number}>([
+      env.DB.prepare("INSERT INTO pokemon_slot_rolls(event_id,twitch_user_id,login,slot,pokemon_id,pokemon_name,price,created_at_utc) VALUES(?1,?2,?3,?4,?5,?6,5000,?7)")
+        .bind(eventId,id,login,slot,chosen.id,chosen.name,nowIso()),
+      env.DB.prepare("SELECT points FROM accounts WHERE login=?1 AND twitch_user_id=?2").bind(login,id)
+    ]);
+    const balance=results[1]?.results?.[0]?.points;
+    return {status:'changed',pokemon:chosen,balance:typeof balance==="number"&&Number.isFinite(balance)?balance:null};
   }catch(error:any){
     const message=String(error?.message||'');
     if(message.includes('insufficient_funds'))return {status:'insufficient',pokemon:null};
@@ -1917,7 +1927,7 @@ async function handleCommand(env: Env, event: TwitchChatEvent) {
     if(openSlot && (selected || places.unlocked===1)){
       const result=await rollExtraPokemon(env,event,openSlot);
       if(result.status==='changed' && result.pokemon)
-        await sendChat(env,`🎲 @${display} nowy Pokémon: ${result.pokemon.name} (#${result.pokemon.id})! Kolekcja ${places.owned.length+1}/${places.unlocked}. Koszt 5 000 YURA. ${selected ? selected.name + ' pozostaje w kolekcji.' : ''}`);
+        await sendChat(env,`🎲 @${display} nowy Pokémon: ${result.pokemon.name} (#${result.pokemon.id})! Kolekcja ${places.owned.length+1}/${places.unlocked}. Koszt 5 000 YURA. ${selected ? selected.name + ' pozostaje w kolekcji. ' : ''}${rollBalanceText(result.balance)}`);
       else if(result.status==='insufficient')await sendChat(env,`@${display} !pokeroll wymaga 5 000 YURA.`);
       else if(result.status==='trade-pending')await sendChat(env,`@${display} najpierw zakończ aktywną wymianę.`);
       else if(result.status==='unavailable')await sendChat(env,`@${display} nie udało się wylosować wolnego Pokémona. Nie pobrano punktów.`);
@@ -1929,7 +1939,7 @@ async function handleCommand(env: Env, event: TwitchChatEvent) {
     if(selected && selected.slot>1){
       const result=await rollExtraPokemon(env,event,selected.slot,selected.id);
       if(result.status==='changed' && result.pokemon)
-        await sendChat(env,`🎲 @${display} ${selected.name} został zastąpiony przez ${result.pokemon.name} (#${result.pokemon.id}) za 5 000 YURA.`);
+        await sendChat(env,`🎲 @${display} ${selected.name} został zastąpiony przez ${result.pokemon.name} (#${result.pokemon.id}) za 5 000 YURA. ${rollBalanceText(result.balance)}`);
       else if(result.status==='insufficient')await sendChat(env,`@${display} !pokeroll wymaga 5 000 YURA.`);
       else if(result.status==='trade-pending')await sendChat(env,`@${display} najpierw zakończ aktywną wymianę.`);
       else if(result.status==='unavailable')await sendChat(env,`@${display} nie udało się wylosować wolnego Pokémona. Bez opłaty.`);
@@ -1943,7 +1953,7 @@ async function handleCommand(env: Env, event: TwitchChatEvent) {
       return;
     }
     if(result.status==='changed' && result.pokemon) {
-      await sendChat(env,`🎲 @${display} wylosowano ${result.pokemon.name} (#${result.pokemon.id}) za 5 000 YURA! Saldo: ${result.balance.toLocaleString('pl-PL')} YURA.`);
+      await sendChat(env,`🎲 @${display} wylosowano ${result.pokemon.name} (#${result.pokemon.id}) za 5 000 YURA! ${rollBalanceText(result.balance)}`);
     } else if(result.status==='unassigned') {
       await sendChat(env,`@${display} najpierw użyj !pokemon — pierwszy Pokémon jest za darmo.`);
     } else if(result.status==='insufficient') {
