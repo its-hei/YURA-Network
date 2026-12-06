@@ -66,17 +66,47 @@ export async function measureUsage<T extends MeterEnv,R>(env:T,name:string,reque
   const scope=usageScope(env,name,requests);
   try{return await work(scope.env);}finally{scope.finish();}
 }
+// Fixed labels only: never record URL parameters, user IDs, query strings or arbitrary paths.
+const routeLabels: Readonly<Record<string,string>> = Object.freeze({
+  "/health":"CLOUD HEALTH",
+  "/eventsub":"CHAT & EVENTSUB",
+  "/api/status":"STATUS POLLING",
+  "/api/dashboard":"DASHBOARD POLLING",
+  "/api/raffle/public":"RAFFLE OVERLAY POLLING",
+  "/api/pokemon/collection":"POKEMON COLLECTION",
+  "/api/pokemon/market/history":"POKEMON MARKET HISTORY",
+  "/api/pokemon/market":"POKEMON MARKET OFFERS",
+  "/api/accounts":"ACCOUNT SNAPSHOT",
+  "/api/ranking":"RANKING SNAPSHOT",
+  "/api/leaderboard":"LEADERBOARD SNAPSHOT",
+  "/api/leaderboard-revision":"LEADERBOARD REVISION",
+  "/api/levels":"LEVELS SNAPSHOT",
+  "/api/levels-revision":"LEVELS REVISION",
+  "/api/public-stats":"PUBLIC STATS",
+  "/api/public-rewards":"PUBLIC REWARD RULES",
+  "/api/avatars":"AVATAR LOOKUP",
+  "/api/points-rates":"POINTS RATES",
+  "/api/points-blacklist":"POINTS BLACKLIST",
+  "/api/points-reset":"POINTS RESET",
+  "/api/exp-settings":"EXP SETTINGS",
+  "/api/discord-member-check":"DISCORD MEMBER CHECK",
+  "/api/discord-member-leave-settings":"DISCORD LEAVE SETTINGS",
+  "/api/admin/discord-self-roles":"DISCORD SELF ROLES API",
+  "/api/admin/discord-onboarding":"DISCORD ONBOARDING API",
+  "/api/admin/discord-auto-roles":"DISCORD AUTO ROLES API",
+  "/api/admin/fc-linkshell":"FC LINKSHELL API",
+  "/discord/interactions":"DISCORD INTERACTIONS",
+  "/api/admin/ffxiv-news":"FFXIV NEWS API",
+  "/api/command-settings":"COMMAND SETTINGS",
+  "/api/oauth-sync":"OAUTH SYNC",
+  "/api/oauth-cloud-grant":"CLOUD OAUTH GRANT",
+  "/api/admin/oauth":"ADMIN OAUTH",
+  "/api/admin/register-eventsub":"EVENTSUB REGISTRATION",
+  "/api/community-watch-settings":"COMMUNITY WATCH SETTINGS",
+  "/api/cloud-runtime-settings":"CLOUD RUNTIME SETTINGS",
+  "/api/death-state":"DEATH COUNTER",
+  "/api/admin/import":"ADMIN IMPORT"
+});
 export function usageRoute(path:string):string {
-  if(path==="/health")return "CLOUD HEALTH";
-  if(path==="/eventsub")return "CHAT & EVENTSUB";
-  if(path==="/api/status"||path==="/api/dashboard")return "CLOUD STATUS";
-  if(path.startsWith("/api/pokemon"))return "POKEMON API";
-  if(path.startsWith("/api/raffle"))return "RAFFLE API";
-  if(path.startsWith("/api/admin/discord")||path.startsWith("/api/discord")||path.startsWith("/discord/")||path.startsWith("/api/admin/fc-linkshell"))return "DISCORD API";
-  if(path.startsWith("/api/admin/ffxiv"))return "FFXIV API";
-  if(path.startsWith("/api/oauth")||path.startsWith("/api/admin/oauth"))return "CLOUD AUTH";
-  if(path.startsWith("/api/points")||path.startsWith("/api/exp"))return "POINTS & EXP SETTINGS";
-  if(/^\/api\/(accounts|ranking|leaderboard|levels|public-stats|public-rewards|avatars)/.test(path))return "PROGRESSION & WEBSITE";
-  if(path.startsWith("/api/command"))return "COMMAND SETTINGS";
-  return "OTHER CLOUD REQUESTS";
+  return Object.prototype.hasOwnProperty.call(routeLabels,path)?routeLabels[path]:"UNCLASSIFIED REQUESTS";
 }

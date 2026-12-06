@@ -29,4 +29,14 @@ test('scope isolates concurrent operations; errors still flush',async()=>{
   await assert.rejects(measureUsage(env,'C',0,async()=>{throw Error('original')}),/original/);
   assert(points.some(p=>p.blobs[0]==='C'));
 });
-test('routes use fixed categories, never user data',()=>{assert.equal(usageRoute('/health'),'CLOUD HEALTH');assert.equal(usageRoute('/api/pokemon/collection'),'POKEMON API');assert.equal(usageRoute('/random/secret'),'OTHER CLOUD REQUESTS')});
+test('routes use fixed operation labels, never user data',()=>{
+  assert.equal(usageRoute('/health'),'CLOUD HEALTH');
+  assert.equal(usageRoute('/api/pokemon/collection'),'POKEMON COLLECTION');
+  assert.equal(usageRoute('/api/raffle/public'),'RAFFLE OVERLAY POLLING');
+  assert.equal(usageRoute('/api/death-state'),'DEATH COUNTER');
+  assert.equal(usageRoute('/api/discord-member-check'),'DISCORD MEMBER CHECK');
+  assert.equal(usageRoute('/api/leaderboard-revision'),'LEADERBOARD REVISION');
+  assert.equal(usageRoute('/api/cloud-runtime-settings'),'CLOUD RUNTIME SETTINGS');
+  assert.equal(usageRoute('/random/secret'),'UNCLASSIFIED REQUESTS');
+  assert.equal(usageRoute('__proto__'),'UNCLASSIFIED REQUESTS');
+});
