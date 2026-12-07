@@ -473,7 +473,7 @@
 
   const pokemonCommands = [
     {command:'!pokemon',usage:'!pokemon',role:'FOLLOWER',cost:'DARMOWE',description:'Pierwszy raz losuje darmowego Pokémona. Później wyświetla wszystkie aktualnie posiadane Pokémony.'},
-    {command:'!pokeslots',usage:'!pokeslots / !pokeslot',role:'FOLLOWER',cost:'DARMOWE',description:'Obie komendy pokazują liczbę odblokowanych miejsc (max. 5), posiadane Pokémony i cenę następnego miejsca.'},
+    {command:'!pokeslots',usage:'!pokeslots / !pokeslot',role:'FOLLOWER',cost:'DARMOWE',description:'Obie komendy pokazują pełny cennik pięciu slotów oraz liczbę odblokowanych miejsc. Kolekcję pokazuje !pokemon.'},
     {command:'!pokebuy',usage:'!pokebuy',role:'FOLLOWER',cost:'30K / 120K / 150K / 200K',description:'Kupuje miejsce i automatycznie losuje do niego Pokémona bez dopłaty. Gdy losowanie się nie powiedzie, zakup jest anulowany bez pobrania punktów.'},
     {command:'!pokeroll',usage:'!pokeroll [nazwa Pokémona]',role:'FOLLOWER',cost:'5 000 YURA',description:'Przy więcej niż jednym odblokowanym miejscu wymagane jest podanie nazwy, np. !pokeroll charizard. Wolne miejsce zostaje wypełnione bez utraty Charizarda; przy pełnej kolekcji zostaje on zastąpiony.'},
     {command:'!pokesell',usage:'!pokesell @nick charizard 10000',role:'FOLLOWER',cost:'MIN. 10 000 YURA',description:'Oferuje wybranego Pokémona z dowolnego slotu w zamian za Pokémona kupującego oraz minimum 10 000 YURA. Oferta ważna 5 minut.'},

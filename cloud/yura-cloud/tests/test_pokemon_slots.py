@@ -108,6 +108,23 @@ class PokerollBalanceReply(unittest.TestCase):
         self.assertIn("results[1]?.results?.[0]?.points",extra)
         roll=source.split('if (key === "pokeroll") {',1)[1].split('if (key === "watchtime")',1)[0]
         self.assertEqual(roll.count("rollBalanceText(result.balance)"),3)
+        for line in roll.splitlines():
+            if "rollBalanceText(result.balance)" in line:
+                self.assertNotIn("5 000",line)
+
+    def test_collection_and_price_replies_are_separate(self):
+        source=(ROOT/"src/index.ts").read_text(encoding="utf-8")
+        commands=source.split('if (key === "pokesell" || key === "pokeaccept" || key === "pokecancel")',1)[1]
+        collection=commands.split('if (key === "pokemon") {',1)[1].split('if (key === "pokeslots" ||',1)[0]
+        self.assertIn("Twoje Pokémony (${places.owned.length}/5)",collection)
+        slots=commands.split('if (key === "pokeslots" || key === "pokebuy") {',1)[1].split('if (key === "pokeroll") {',1)[0]
+        self.assertLess(slots.index('if(key==="pokeslots")'),slots.index("if(!places.unlocked)"))
+        self.assertIn("POKEMON_SLOT_PRICES.slice(1)",slots)
+        self.assertIn("Cennik slotów:",slots)
+        self.assertNotIn("places.owned.map",slots)
+        bought=next(line for line in slots.splitlines() if "odblokował slot" in line)
+        self.assertNotIn("result.price",bought)
+        self.assertNotIn("Kolekcja",bought)
 
 if __name__=="__main__":
     unittest.main()

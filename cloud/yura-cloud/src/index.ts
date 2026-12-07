@@ -709,7 +709,7 @@ function commandUsageForSuggestion(key: string, cfg: CommandConfig) {
   if (key === "gamble") return `${primary} <kwota|procent%|all>`;
   if (key === "pokemon") return `${primary} (darmowe pierwsze losowanie / sprawdzenie)`;
   if (key === "pokeroll") return `${primary} [nazwa Pokémona] (5 000 YURA)`;
-  if (key === "pokeslots") return `${primary} (kolekcja i ceny miejsc)`;
+  if (key === "pokeslots") return `${primary} (cennik slotów)`;
   if (key === "pokebuy") return `${primary} (kup następne miejsce)`;
   if (key === "pokesell") return `${primary} @nick <pokemon> <kwota min. 10000>`;
   if (key === "pokeaccept") return `${primary} <pokemon> <kwota oferty>`;
@@ -1888,7 +1888,7 @@ async function handleCommand(env: Env, event: TwitchChatEvent) {
     } else {
       const places=await getPokemonPlaces(env,String(event.chatter_user_id||''));
       const owned=places.owned.map(p=>p.name+' (#'+p.id+')').join(', ');
-      await sendChat(env,`🎮 @${display} Twoje Pokémony (${places.owned.length}/${places.unlocked}, max. 5): ${owned}. Sprawdź miejsca: !pokeslots.`);
+      await sendChat(env,`🎮 @${display} Twoje Pokémony (${places.owned.length}/5): ${owned}.`);
     }
     return;
   }
@@ -1896,15 +1896,15 @@ async function handleCommand(env: Env, event: TwitchChatEvent) {
     if(parts.length!==1){await sendChat(env,`@${display} użyj !${key} bez argumentów.`);return;}
     const userId=String(event.chatter_user_id||'');
     const places=await getPokemonPlaces(env,userId);
-    if(!places.unlocked){await sendChat(env,`@${display} najpierw użyj !pokemon, aby otrzymać darmowego Pokémona.`);return;}
     if(key==="pokeslots"){
-      const names=places.owned.map(x=>x.name).join(', ');
-      const next=places.unlocked<5 ? ' Następne miejsce: '+POKEMON_SLOT_PRICES[places.unlocked+1].toLocaleString('pl-PL')+' YURA (!pokebuy).' : ' Wszystkie miejsca odblokowane.';
-      await sendChat(env,`🎮 @${display} Odblokowane sloty: ${places.unlocked}/5 • Pokémony: ${places.owned.length}/${places.unlocked}. ${names}.`+next);return;
+      const prices=POKEMON_SLOT_PRICES.slice(1).map((price,i)=>"#"+(i+1)+" "+(price===0?"DARMOWY":price.toLocaleString("pl-PL"))).join(" • ");
+      const next=places.unlocked===0?" • Pierwszy: !pokemon":places.unlocked<5?" • Kup kolejny: !pokebuy":"";
+      await sendChat(env,`🎮 @${display} Cennik slotów: ${prices} YURA. Odblokowano: ${places.unlocked}/5${next}`);return;
     }
+    if(!places.unlocked){await sendChat(env,`@${display} najpierw użyj !pokemon, aby otrzymać darmowego Pokémona.`);return;}
     const result=await buyPokemonPlace(env,event);
     if(result.status==='bought' && result.pokemon)
-      await sendChat(env,`✅ @${display} kupiono miejsce ${result.slot}/5 za ${result.price.toLocaleString('pl-PL')} YURA i wylosowano ${result.pokemon.name} (#${result.pokemon.id})! Kolekcja powiększona automatycznie.`);
+      await sendChat(env,`✅ @${display} odblokował slot ${result.slot}/5 i wylosował ${result.pokemon.name} (#${result.pokemon.id})!`);
     else if(result.status==='unavailable')
       await sendChat(env,`@${display} nie udało się bezpiecznie wylosować Pokémona. Zakup anulowany, punkty nie zostały pobrane.`);
     else if(result.status==='insufficient')await sendChat(env,`@${display} miejsce ${result.slot}/5 kosztuje ${result.price.toLocaleString('pl-PL')} YURA. Sprawdź !points.`);
@@ -1917,17 +1917,17 @@ async function handleCommand(env: Env, event: TwitchChatEvent) {
     if(!places.unlocked){await sendChat(env,`@${display} najpierw użyj !pokemon — pierwszy Pokémon jest za darmo.`);return;}
     const target=parts.slice(1).join(' ').trim();
     if(places.unlocked>1 && !target){
-      await sendChat(env,`@${display} masz ${places.unlocked} odblokowanych miejsc. Podaj nazwę posiadanego Pokémona, np. !pokeroll charizard (!pokeslots pokaże kolekcję).`);return;
+      await sendChat(env,`@${display} masz ${places.unlocked} odblokowanych miejsc. Podaj nazwę posiadanego Pokémona, np. !pokeroll charizard (!pokemon pokaże kolekcję).`);return;
     }
     const selected=target ? findTradePokemon(places.owned,target) : null;
     if(target && !selected){
-      await sendChat(env,`@${display} nie masz Pokémona ${target}. Użyj !pokeslots, aby sprawdzić kolekcję.`);return;
+      await sendChat(env,`@${display} nie masz Pokémona ${target}. Użyj !pokemon, aby sprawdzić kolekcję.`);return;
     }
     const openSlot=Array.from({length:places.unlocked},(_,i)=>i+1).find(n=>!places.owned.some(x=>x.slot===n));
     if(openSlot && (selected || places.unlocked===1)){
       const result=await rollExtraPokemon(env,event,openSlot);
       if(result.status==='changed' && result.pokemon)
-        await sendChat(env,`🎲 @${display} nowy Pokémon: ${result.pokemon.name} (#${result.pokemon.id})! Kolekcja ${places.owned.length+1}/${places.unlocked}. Koszt 5 000 YURA. ${selected ? selected.name + ' pozostaje w kolekcji. ' : ''}${rollBalanceText(result.balance)}`);
+        await sendChat(env,`🎲 @${display} nowy Pokémon: ${result.pokemon.name} (#${result.pokemon.id})! Kolekcja ${places.owned.length+1}/${places.unlocked}. ${selected ? selected.name + ' pozostaje w kolekcji. ' : ''}• ${rollBalanceText(result.balance)}`);
       else if(result.status==='insufficient')await sendChat(env,`@${display} !pokeroll wymaga 5 000 YURA.`);
       else if(result.status==='trade-pending')await sendChat(env,`@${display} najpierw zakończ aktywną wymianę.`);
       else if(result.status==='unavailable')await sendChat(env,`@${display} nie udało się wylosować wolnego Pokémona. Nie pobrano punktów.`);
@@ -1939,7 +1939,7 @@ async function handleCommand(env: Env, event: TwitchChatEvent) {
     if(selected && selected.slot>1){
       const result=await rollExtraPokemon(env,event,selected.slot,selected.id);
       if(result.status==='changed' && result.pokemon)
-        await sendChat(env,`🎲 @${display} ${selected.name} został zastąpiony przez ${result.pokemon.name} (#${result.pokemon.id}) za 5 000 YURA. ${rollBalanceText(result.balance)}`);
+        await sendChat(env,`🎲 @${display} ${selected.name} został zastąpiony przez ${result.pokemon.name} (#${result.pokemon.id}). • ${rollBalanceText(result.balance)}`);
       else if(result.status==='insufficient')await sendChat(env,`@${display} !pokeroll wymaga 5 000 YURA.`);
       else if(result.status==='trade-pending')await sendChat(env,`@${display} najpierw zakończ aktywną wymianę.`);
       else if(result.status==='unavailable')await sendChat(env,`@${display} nie udało się wylosować wolnego Pokémona. Bez opłaty.`);
@@ -1953,7 +1953,7 @@ async function handleCommand(env: Env, event: TwitchChatEvent) {
       return;
     }
     if(result.status==='changed' && result.pokemon) {
-      await sendChat(env,`🎲 @${display} wylosowano ${result.pokemon.name} (#${result.pokemon.id}) za 5 000 YURA! ${rollBalanceText(result.balance)}`);
+      await sendChat(env,`🎲 @${display} wylosowano ${result.pokemon.name} (#${result.pokemon.id})! • ${rollBalanceText(result.balance)}`);
     } else if(result.status==='unassigned') {
       await sendChat(env,`@${display} najpierw użyj !pokemon — pierwszy Pokémon jest za darmo.`);
     } else if(result.status==='insufficient') {
