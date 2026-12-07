@@ -177,7 +177,7 @@
     "aliases": [],
     "permission": "Follower",
     "usage": "!pokebuy",
-    "description": "Kupuje kolejne miejsce na sta\u0142e i automatycznie losuje do niego Pok\u00E9mona bez dodatkowej op\u0142aty. Koszty: 30 000, 120 000, 250 000 i 400 000 YURA (\u0142\u0105cznie 800 000). Nieudany zakup nie pobiera punkt\u00F3w.",
+    "description": "Kupuje kolejne miejsce na sta\u0142e i automatycznie losuje do niego Pok\u00E9mona bez dodatkowej op\u0142aty. Koszty: 30 000, 100 000, 150 000 i 200 000 YURA (\u0142\u0105cznie 480 000). Nieudany zakup nie pobiera punkt\u00F3w.",
     "category": "POK\u00C9MON",
     "source": "YURA"
   },

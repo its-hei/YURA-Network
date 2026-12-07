@@ -94,5 +94,20 @@ class SlotAutoDrawSafety(unittest.TestCase):
           VALUES('reroll-1','101','humi',3,30,'Nidorina',5000,?)""",(NOW,))
         self.assertEqual(self.snapshot(),(845000,((2,6),(3,30)),((2,),(3,)),3))
 
+    def test_new_prices_preserve_existing_purchases_and_charge_exactly(self):
+        before=self.snapshot()
+        for version in ("0021_pokemon_slot_market.sql","0022_pokemon_slot_prices.sql"):
+            self.db.executescript((ROOT/"migrations"/version).read_text(encoding="utf-8"))
+        self.assertEqual(self.snapshot(),before)
+        with self.assertRaisesRegex(sqlite3.IntegrityError,"invalid_slot"):
+            self.buy(3,120000,"old-price",25,"Pikachu")
+        self.assertEqual(self.snapshot(),before)
+        self.buy(3,100000,"new-3",25,"Pikachu")
+        self.buy(4,150000,"new-4",27,"Sandshrew")
+        self.buy(5,200000,"new-5",30,"Nidorina")
+        self.assertEqual(self.snapshot(),(520000,((2,6),(3,25),(4,27),(5,30)),(2,3,4,5),4))
+        self.assertEqual(self.db.execute("SELECT SUM(price) FROM pokemon_slot_unlocks").fetchone()[0],480000)
+        self.assertEqual(self.db.execute("SELECT SUM(delta) FROM transactions").fetchone()[0],-480000)
+
 if __name__=="__main__":
     unittest.main()
