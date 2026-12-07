@@ -347,7 +347,7 @@
     }
     if((item.slotsUnlocked||1)<5)
       rosterList.append(make('small','pokemon-trainer-history-note',
-        'Następne miejsce: ' + ({1:'30 000',2:'100 000',3:'150 000',4:'200 000'}[item.slotsUnlocked]||'—') + ' YURA'));
+        'Następne miejsce: ' + ({1:'30 000',2:'120 000',3:'150 000',4:'200 000'}[item.slotsUnlocked]||'—') + ' YURA'));
     rosterSection.append(rosterList);
     details.append(rosterSection,trainerHistory(item));
     card.append(summary, details);
@@ -474,7 +474,7 @@
   const pokemonCommands = [
     {command:'!pokemon',usage:'!pokemon',role:'FOLLOWER',cost:'DARMOWE',description:'Pierwszy raz losuje darmowego Pokémona. Później wyświetla wszystkie aktualnie posiadane Pokémony.'},
     {command:'!pokeslots',usage:'!pokeslots / !pokeslot',role:'FOLLOWER',cost:'DARMOWE',description:'Obie komendy pokazują liczbę odblokowanych miejsc (max. 5), posiadane Pokémony i cenę następnego miejsca.'},
-    {command:'!pokebuy',usage:'!pokebuy',role:'FOLLOWER',cost:'30K / 100K / 150K / 200K',description:'Kupuje miejsce i automatycznie losuje do niego Pokémona bez dopłaty. Gdy losowanie się nie powiedzie, zakup jest anulowany bez pobrania punktów.'},
+    {command:'!pokebuy',usage:'!pokebuy',role:'FOLLOWER',cost:'30K / 120K / 150K / 200K',description:'Kupuje miejsce i automatycznie losuje do niego Pokémona bez dopłaty. Gdy losowanie się nie powiedzie, zakup jest anulowany bez pobrania punktów.'},
     {command:'!pokeroll',usage:'!pokeroll [nazwa Pokémona]',role:'FOLLOWER',cost:'5 000 YURA',description:'Przy więcej niż jednym odblokowanym miejscu wymagane jest podanie nazwy, np. !pokeroll charizard. Wolne miejsce zostaje wypełnione bez utraty Charizarda; przy pełnej kolekcji zostaje on zastąpiony.'},
     {command:'!pokesell',usage:'!pokesell @nick charizard 10000',role:'FOLLOWER',cost:'MIN. 10 000 YURA',description:'Oferuje wybranego Pokémona z dowolnego slotu w zamian za Pokémona kupującego oraz minimum 10 000 YURA. Oferta ważna 5 minut.'},
     {command:'!pokeaccept',usage:'!pokeaccept pikachu 10000',role:'FOLLOWER',cost:'WYMIANA',description:'Wybiera Pokémona z własnej kolekcji i potwierdza identyczną cenę oferty. Wymiana następuje po 15 sekundach, chyba że jedna ze stron ją anuluje.'},

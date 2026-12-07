@@ -1307,7 +1307,7 @@ async function assignFirstPokemonForChat(env:Env,event:TwitchChatEvent):Promise<
     .bind(id).first<any>();
   return actual?{id:Number(actual.pokemon_id),name:formatPokemonName(String(actual.pokemon_name)),created:false}:null;
 }
-const POKEMON_SLOT_PRICES=[0,0,30000,100000,150000,200000];
+const POKEMON_SLOT_PRICES=[0,0,30000,120000,150000,200000];
 type PokemonPlace={slot:number;id:number;name:string};
 async function getPokemonPlaces(env:Env,userId:string):Promise<{unlocked:number;owned:PokemonPlace[]}>{
   const primary=await env.DB.prepare("SELECT pokemon_id,pokemon_name FROM pokemon_profiles WHERE twitch_user_id=?1").bind(userId).first<any>();
