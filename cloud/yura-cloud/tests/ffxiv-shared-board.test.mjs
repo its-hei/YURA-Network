@@ -15,3 +15,11 @@ test("Active events are grouped, official artwork and Dalamud status remain",()=
   assert.equal(embeds.length,4);assert.match(embeds[0].description,/Event 2/);assert.ok(embeds[0].image);
   assert.equal(embeds[3].color,0x23A55A);assert.match(embeds[3].description,/Przywrócone/);
 });
+
+test("Previous Fashion report stays visible but explicitly archived after Tuesday reset",()=>{
+ const at=Date.UTC(2026,11,8,12),fashion={id:"website-fashion-week-462",title:"Fashion Report",url:"https://fashionreportxiv.com/",image:"https://fashionreportxiv.com/hint.png",expires:Date.UTC(2026,11,8,8),fashionArchived:true};
+ const embeds=renderSharedFfxivEmbeds({event:null,fashion,patch:null,dalamud:null},at);
+ assert.match(embeds[1].title,/Week 462.*archiwalny/);
+ assert.match(embeds[1].description,/Week 463/);
+ assert.ok(embeds[1].image);
+});

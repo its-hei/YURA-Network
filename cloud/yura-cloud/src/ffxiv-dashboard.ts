@@ -3,7 +3,7 @@
 // thread before the main message is edited. No daily no-news posts.
 import type {LiveEvent} from "./ffxiv-events";
 import {discordFfxivRequest} from "./ffxiv-discord-api.ts";
-import {isCurrentFashion,reportWeek} from "./ffxiv-fashion-website.ts";
+import {fashionPeriod,isCurrentFashion,reportWeek} from "./ffxiv-fashion-website.ts";
 import {mergeDalamudStatus,normalizeDalamudStatus,type DalamudOfficialStatus} from "./ffxiv-dalamud-status.ts";
 
 interface Env {DB:D1Database; DISCORD_BOT_TOKEN?:string}
@@ -14,7 +14,7 @@ export type Sources={
 export type BoardConfig={guildId:string;channelId:string;fashion:boolean;events:boolean;dalamud:boolean;lodestone:boolean};
 type Category="event"|"fashion"|"patch"|"dalamud";
 type Current={id:string;title:string;url:string;end?:number;image?:string;imageProxy?:string;guideImage?:string;expires?:number;
-  otherEvents?:Current[];dalamudStatus?:DalamudOfficialStatus;dalamudStatusFresh?:boolean};
+  fashionArchived?:boolean;otherEvents?:Current[];dalamudStatus?:DalamudOfficialStatus;dalamudStatusFresh?:boolean};
 type Post={anchor:string;thread:string;current:Current|null;retiredId?:string;renderRevision?:number;pendingDelete?:string};
 const RENDER_REVISION=14;
 const ORDER:Category[]=["event","fashion","patch","dalamud"];
@@ -1236,15 +1236,20 @@ async function withSharedLease<T>(env:Env,cfg:BoardConfig,work:()=>Promise<T>):P
 }
 const emptyTitles:Record<Category,string>={event:"FFXIV • Eventy",fashion:"Fashion Report",patch:"Patch Notes",dalamud:"Dalamud • status pluginów"};
 const emptyDescriptions:Record<Category,string>={event:"Brak potwierdzonego trwającego eventu.",fashion:"Oczekujemy na następny Fashion Report.",patch:"Czekamy na oficjalne patch notes.",dalamud:"**Serwery:** ⚪ Niepotwierdzone\n**Pluginy:** ⚪ Niepotwierdzone"};
-export function renderSharedFfxivEmbeds(sections:Record<Category,Current|null>):any[]{
+export function renderSharedFfxivEmbeds(sections:Record<Category,Current|null>,at=Date.now()):any[]{
   return ORDER.map(cat=>{
     const current=sections[cat];
-    if(!current)return {title:emptyTitles[cat],description:emptyDescriptions[cat],
+    if(!current)return {title:emptyTitles[cat],description:cat==="fashion"?emptyDescriptions[cat]+" • Week "+fashionPeriod(at).week:emptyDescriptions[cat],
       color:FFXIV_CARD_PALETTE[cat].color};
     // Exactly four embeds even when multiple events are active. Keep the lead
     // official image and list the remaining events with links in that section.
     const lead=cat==="event"?eventItems(current)[0]:current;
     const embed=embedsFor(cat,lead)[0] as any;
+    if(cat==="fashion"&&(current.fashionArchived||!isCurrentFashion(current,at))){
+      const week=reportWeek(current.id);
+      embed.title="Fashion Report • "+(week===null?"ostatni raport":"Week "+week)+" (archiwalny)";
+      embed.description="**Nieaktualne po resecie.** Oczekujemy na Week "+fashionPeriod(at).week+".\nNastępne rozwiązania: "+eventEndPoland(fashionPeriod(at).start+3*86400000+60*60000)+ " (planowany początek ocen).";
+    }
     if(cat==="event"){
       const more=eventItems(current).slice(1).map(item=>
         "• ["+safe(item.title,100).replace(/[\[\]()*]/g,"")+"]("+item.url+") • do "+eventEndPoland(item.end));
@@ -1429,7 +1434,7 @@ function sameSharedSection(cat:Category,a:Current|null,b:Current|null){
     const x=a?.dalamudStatus,y=b?.dalamudStatus;
     return (!!a===!!b)&&x?.state===y?.state&&x?.servers===y?.servers&&x?.patch===y?.patch&&x?.messageId===y?.messageId;
   }
-  return !changed(a,b)&&a?.title===b?.title&&a?.end===b?.end&&a?.expires===b?.expires&&a?.guideImage===b?.guideImage;
+  return !changed(a,b)&&a?.title===b?.title&&a?.end===b?.end&&a?.expires===b?.expires&&a?.fashionArchived===b?.fashionArchived&&a?.guideImage===b?.guideImage;
 }
 async function applyShared(env:Env,cfg:BoardConfig,p:SharedBoard,next:SharedBoard["sections"],verify=false,verifiedFashion?:Blob){
   const errors:string[]=[],changes=ORDER.filter(cat=>!sameSharedSection(cat,p.sections[cat],next[cat]));
@@ -1466,14 +1471,20 @@ export async function updateSharedFfxiv(env:Env,cfg:BoardConfig,src:Sources,veri
     else next.event=null;
     if(cfg.fashion){
       const old=next.fashion,live=src.fashion;
-      if(live&&live.id!==p.retiredFashion&&isCurrentFashion(live,at)){
-        if(old?.id===live.id)next.fashion=old.expires&&old.expires<=at?null:{...old,image:live.image||old.image,imageProxy:live.imageProxy||old.imageProxy};
+      if(live&&isCurrentFashion(live,at)){
+        if(old?.id===live.id)next.fashion={...old,expires:nextTuesdayResetUTC(at),fashionArchived:false,image:live.image||old.image,imageProxy:live.imageProxy||old.imageProxy};
         else if(isCurrentFashion(old,at)&&reportWeek(old!.id)!==null&&reportWeek(old!.id)===reportWeek(live.id)){
           // Already displayed a verified guide for this week. Keep the native
           // file rather than reposting a duplicate when Discord catches up.
           next.fashion=old;
         }else next.fashion=toCurrent("fashion",live,at);
-      }else if(old&&!isCurrentFashion(old,at))next.fashion=null;
+      }else if(old&&!isCurrentFashion(old,at))next.fashion={...old,fashionArchived:true};
+      else if(!old&&live?.image&&reportWeek(live.id)===fashionPeriod(at).week-1){
+        // Recover the previous verified Discord report if an older deployment
+        // already cleared the card. Do not recover from the mutable website PNG.
+        if(live.source==="fashion"&&live.id.startsWith("discord-fashion-week-"))
+          next.fashion={...toCurrent("fashion",live,at)!,expires:fashionPeriod(at).start,fashionArchived:true};
+      }
     }else next.fashion=null;
     if(cfg.lodestone&&src.patch){
       const fresh=toCurrent("patch",src.patch,at);
@@ -1497,18 +1508,39 @@ export async function refreshSharedDalamud(env:Env,cfg:BoardConfig,status:Dalamu
     return {checked:1,updated:r.updated,verified:1,errors:r.errors};
   });}catch(e:any){return {checked:0,updated:0,verified:0,errors:[String(e?.message||e)]};}
 }
+async function recoverPreviousFashion(env:Env,cfg:BoardConfig,p:SharedBoard,at:number):Promise<Current|null>{
+  const id=p.retiredFashion||"",week=reportWeek(id),period=fashionPeriod(at);
+  if(week!==period.week-1)return null;
+  try{
+    const rows=await api(env,"channels/"+p.thread+"/messages?limit=20");
+    if(!Array.isArray(rows))return null;
+    const self=String((await api(env,"users/@me")).id);
+    const expectedReset=fashionResetLabel(period.start);
+    for(const row of rows){
+      if(String(row.author?.id)!==self||!String(row.content||"").startsWith("📁 Poprzednia informacja"))continue;
+      if(!(row.embeds||[]).some((e:any)=>e.title===expectedReset))continue;
+      const a=(row.attachments||[]).find((x:any)=>/^fashion-report\./.test(String(x.filename)));
+      if(a?.url&&publicFashionImageUrl(String(a.url)))return {
+        id,title:"Fashion Report • Week "+week,url:"https://fashionreportxiv.com/",
+        image:String(a.url),imageProxy:String(a.proxy_url||""),expires:period.start,fashionArchived:true
+      };
+    }
+  }catch{}
+  return null;
+}
 export async function expireSharedFfxiv(env:Env,cfg:BoardConfig,at=Date.now()){
   try{return await withSharedLease(env,cfg,async()=>{
     const p=await initializeShared(env,cfg),next={...p.sections};
     next.event=activeEventSet([],next.event,at);
-    if(next.fashion?.expires&&next.fashion.expires<=at)next.fashion=null;
+    if(cfg.fashion&&next.fashion&&!isCurrentFashion(next.fashion,at))next.fashion={...next.fashion,fashionArchived:true};
+    if(cfg.fashion&&!next.fashion)next.fashion=await recoverPreviousFashion(env,cfg,p,at);
     const r=await applyShared(env,cfg,p,next);
     return {expired:r.changes,errors:r.errors};
   });}catch(e:any){return {expired:[],errors:[String(e?.message||e)]};}
 }
 export async function verifySharedFashion(env:Env,cfg:BoardConfig){
   const p=await loadShared(env,cfg);
-  if(!p?.sections.fashion?.image)return {attached:false,reason:"Brak bieżącego Fashion Reportu w Cloud"};
+  if(!p?.sections.fashion?.image)return {attached:false,reason:"Brak zapisanego Fashion Reportu w Cloud"};
   const live=await api(env,sharedPath(cfg,p));
   const attachment=(live.attachments||[]).find((a:any)=>/^fashion-report\./.test(String(a.filename)));
   return {attached:!!attachment,reason:attachment?"Grafika zapisana w wiadomości FFXIV":"Brak natywnej grafiki",messageId:p.anchor};
@@ -1516,7 +1548,7 @@ export async function verifySharedFashion(env:Env,cfg:BoardConfig){
 
 export async function hasCurrentSharedFashion(env:Env,cfg:BoardConfig,at=Date.now()){
   const p=await loadShared(env,cfg);
-  if(p)return p.ready&&isCurrentFashion(p.sections.fashion,at);
+  if(p)return p.ready&&!p.sections.fashion?.fashionArchived&&isCurrentFashion(p.sections.fashion,at);
   const legacy=await loadPost(env,cfg,"fashion");
   return false; // legacy anchor still needs migration and verification
 }

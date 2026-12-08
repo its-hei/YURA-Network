@@ -207,10 +207,10 @@ async function chooseFashionFallback(env:NewsEnv,cfg:NewsConfig,at=Date.now(),ma
   // Manual REFRESH STATUSES is exempt; it does not consume tomorrow's check.
   const t=warsawTime(new Date(at));
   if(!manual){
-    if(t.hour!==10||t.minute>=15)return {status:"waiting-daily-check",candidate:undefined,blob:undefined};
+    if((t.hour!==10&&t.hour!==16)||t.minute>=15)return {status:"waiting-daily-check",candidate:undefined,blob:undefined};
     const slotKey=key+"_day";
     const claim=await env.DB.prepare("INSERT INTO meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE meta.value<>excluded.value")
-      .bind(slotKey,t.day).run();
+      .bind(slotKey,t.day+"-"+t.hour).run();
     if(!claim.meta.changes)return {status:"waiting-next-day",candidate:undefined,blob:undefined};
   }
   let previous:{week:number;hash:string}|undefined;
@@ -230,11 +230,13 @@ async function checkMissingFashion(env:NewsEnv,cfg:NewsConfig,at=Date.now()){
   if(!cfg.fashion||!cfg.channelId||await hasCurrentSharedFashion(env,cfg,at))return;
   let poll:FashionPoll|null=null;
   try{poll=await pollFollowedFashion(env,cfg.guildId,cfg.fashionSourceChannelId);}catch{}
-  // Keep the existing hourly Discord check, without visiting the website.
-  const candidate:SourceItem|undefined=isCurrentFashion(poll?.candidate,at)?poll?.candidate:undefined;
+  // Prefer Discord; bounded website fallback at the scheduled slots only.
+  let candidate:SourceItem|undefined=isCurrentFashion(poll?.candidate,at)?poll?.candidate:undefined;
+  let blob:Blob|undefined;
   let status=candidate?"discord-current":"waiting-daily-check";
+  if(!candidate){try{const fallback=await chooseFashionFallback(env,cfg,at);candidate=fallback.candidate;blob=fallback.blob;status=fallback.status;}catch{status="website-unavailable";}}
   if(candidate){
-    const r=await updateSharedFfxiv(env,cfg,{events:null,fashion:candidate},false);
+    const r=await updateSharedFfxiv(env,cfg,{events:null,fashion:candidate},false,blob);
     if(r.errors.length)status="partial: "+r.errors.join(" | ").slice(0,300);
     else if(poll&&candidate===poll.candidate)await acknowledgeFashionPoll(env,cfg.guildId,poll);
   }
@@ -327,6 +329,7 @@ export async function checkFfxivNews(env: NewsEnv, force = false, repairFashion 
       try{
         const fallback=await chooseFashionFallback(env,{...cfg,channelId},Date.now(),force);
         sources.fashion=fallback.candidate;verifiedFashion=fallback.blob;
+        if(!sources.fashion&&fashionPoll?.candidate?.image) sources.fashion=fashionPoll.candidate;
         fashionDiagnostic.status=fallback.status;
         if(fallback.candidate){fashionDiagnostic.report_id=fallback.candidate.id;fashionDiagnostic.error="";}
       }catch(e:any){fashionDiagnostic.status="website-unavailable";fashionDiagnostic.error=String(e?.message||e).slice(0,200);}
@@ -351,9 +354,9 @@ export async function checkFfxivNews(env: NewsEnv, force = false, repairFashion 
     if(result.errors.some(x=>x.startsWith("fashion "))) {
       fashionDiagnostic.status="publish-error";
       fashionDiagnostic.error=result.errors.filter(x=>x.startsWith("fashion ")).join(" | ");
-    } else if(sources.fashion===fashionPoll?.candidate && fashionPoll?.candidate && result.changes.includes("fashion")) {
+    } else if(sources.fashion===fashionPoll?.candidate && fashionPoll?.candidate && isCurrentFashion(fashionPoll.candidate) && result.changes.includes("fashion")) {
       fashionDiagnostic.status="published";
-    } else if(sources.fashion===fashionPoll?.candidate && fashionPoll?.candidate) {
+    } else if(sources.fashion===fashionPoll?.candidate && fashionPoll?.candidate && isCurrentFashion(fashionPoll.candidate)) {
       fashionDiagnostic.status="already-current";
     }
     await writeMeta(env,"ffxiv_fashion_follow_last_diagnostic",JSON.stringify(fashionDiagnostic).slice(0,1500));
