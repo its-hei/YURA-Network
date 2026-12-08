@@ -105,7 +105,7 @@ class SlotAutoDrawSafety(unittest.TestCase):
         self.buy(3,100000,"new-3",25,"Pikachu")
         self.buy(4,150000,"new-4",27,"Sandshrew")
         self.buy(5,200000,"new-5",30,"Nidorina")
-        self.assertEqual(self.snapshot(),(520000,((2,6),(3,25),(4,27),(5,30)),(2,3,4,5),4))
+        self.assertEqual(self.snapshot(),(520000,((2,6),(3,25),(4,27),(5,30)),((2,),(3,),(4,),(5,)),4))
         self.assertEqual(self.db.execute("SELECT SUM(price) FROM pokemon_slot_unlocks").fetchone()[0],480000)
         self.assertEqual(self.db.execute("SELECT SUM(delta) FROM transactions").fetchone()[0],-480000)
 
@@ -119,7 +119,7 @@ class SlotAutoDrawSafety(unittest.TestCase):
         self.buy(3,120000,"new-3",25,"Pikachu")
         self.buy(4,150000,"new-4",27,"Sandshrew")
         self.buy(5,200000,"new-5",30,"Nidorina")
-        self.assertEqual(self.snapshot(),(500000,((2,6),(3,25),(4,27),(5,30)),(2,3,4,5),4))
+        self.assertEqual(self.snapshot(),(500000,((2,6),(3,25),(4,27),(5,30)),((2,),(3,),(4,),(5,)),4))
         self.assertEqual(self.db.execute("SELECT SUM(price) FROM pokemon_slot_unlocks").fetchone()[0],500000)
 
 if __name__=="__main__":
