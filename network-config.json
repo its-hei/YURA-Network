@@ -1,6 +1,6 @@
 {
   "schemaVersion": 4,
-  "updatedAt": "2026-12-11T18:31:32.4002883\u002B01:00",
+  "updatedAt": "2026-12-11T19:29:14.8177508\u002B01:00",
   "timeZone": "Europe/Warsaw",
   "anchorMonday": "2026-09-28",
   "anchorShift": "RANO",
@@ -156,7 +156,7 @@
     "2026-12-11": {
       "templateGenerated": false,
       "enabled": true,
-      "start": "19:30",
+      "start": "20:00",
       "end": "23:00",
       "category": "FFXIV",
       "artUrl": "",
