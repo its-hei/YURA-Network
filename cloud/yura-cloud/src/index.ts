@@ -2594,8 +2594,8 @@ async function flushPendingPresence(env: Env, pending: PendingPresenceState, flu
     let rate=tier==="3000"?rates.tier3_per_10m:tier==="2000"?rates.tier2_per_10m:tier==="1000"?rates.tier1_per_10m:rates.base_per_10m;
     if(roles?.vips.has("id:"+user.user_id)||roles?.vips.has("login:"+login))rate+=rates.vip_bonus_per_10m;
     if(roles?.moderators.has("id:"+user.user_id)||roles?.moderators.has("login:"+login))rate+=rates.mod_bonus_per_10m;
-    // The channel owner receives the base rate, without self-sub or role bonuses.
-    const effectiveRate = isAccrualBroadcaster ? rates.base_per_10m : pointsBlacklist.has(login) ? 0 : rate;
+    // The channel owner receives the configured Tier 3 rate, without additional role bonuses.
+    const effectiveRate = isAccrualBroadcaster ? rates.tier3_per_10m : pointsBlacklist.has(login) ? 0 : rate;
     const scaled = remainder + seconds * effectiveRate;
     const award = Math.floor(scaled / 600);
     const nextRemainder = scaled % 600;

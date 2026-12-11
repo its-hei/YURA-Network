@@ -49,7 +49,7 @@ class Qualification(unittest.TestCase):
         self.assertIn('messages>=5',qualification)
         self.assertIn('if(newMessage && (isAccrualBroadcaster || await viewerQualification(env,login,event.chatter_user_id)))',source)
         self.assertIn('if (!isAccrualBroadcaster) await awardExpForChat',source)
-        self.assertIn('const effectiveRate = isAccrualBroadcaster ? rates.base_per_10m',source)
+        self.assertIn('const effectiveRate = isAccrualBroadcaster ? rates.tier3_per_10m',source)
         self.assertIn('if(!isAccrualBroadcaster && !qualification)',source)
         self.assertIn('if (streamState.login && env.TWITCH_BROADCASTER_ID',source)
     def test_accrual_history_sql(self):
