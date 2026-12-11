@@ -37,7 +37,7 @@ class Qualification(unittest.TestCase):
         self.message(1,"New")
         self.message(2,"new")
         self.assertEqual(self.count("NEW"),(2,""))
-    def test_manual_join_broadcaster_exception_does_not_change_accrual(self):
+    def test_broadcaster_exception_is_scoped_to_accrual_and_manual_join(self):
         source=(ROOT/"src/index.ts").read_text(encoding="utf-8")
         join=source.split('if (cmd === "!join") {',1)[1].split('if (state.mode === "jackpot")',1)[0]
         self.assertIn('knownBotLogin(login)',join)
@@ -47,5 +47,34 @@ class Qualification(unittest.TestCase):
         qualification=source.split('async function viewerQualification(',1)[1].split('async function qualificationBatch(',1)[0]
         self.assertIn('userId===env.TWITCH_BROADCASTER_ID)return null;',qualification)
         self.assertIn('messages>=5',qualification)
-        self.assertIn('if(newMessage && await viewerQualification(env,login,event.chatter_user_id))',source)
+        self.assertIn('if(newMessage && (isAccrualBroadcaster || await viewerQualification(env,login,event.chatter_user_id)))',source)
+        self.assertIn('if (!isAccrualBroadcaster) await awardExpForChat',source)
+        self.assertIn('const effectiveRate = isAccrualBroadcaster ? rates.base_per_10m',source)
+        self.assertIn('if(!isAccrualBroadcaster && !qualification)',source)
+        self.assertIn('if (streamState.login && env.TWITCH_BROADCASTER_ID',source)
+    def test_accrual_history_sql(self):
+        db=sqlite3.connect(":memory:")
+        db.executescript((ROOT/"migrations/0024_accrual_stream_history.sql").read_text())
+        db.executescript("""
+        CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT);
+        INSERT INTO meta VALUES('stream_started_at_utc','2026-12-11T12:00:00Z');
+        CREATE TABLE transactions(login TEXT,display_name TEXT,delta INTEGER,reason TEXT,source TEXT,created_at_utc TEXT);
+        CREATE INDEX idx_transactions_time ON transactions(created_at_utc);
+        INSERT INTO transactions VALUES
+          ('hei','Hei',2000,'presence accrual','cloud-cron','2026-12-11T12:10:00.000Z'),
+          ('hei','Hei',50,'chat message','eventsub','2026-12-11T12:11:00.000Z'),
+          ('hei','Hei',9999,'gamble win','eventsub','2026-12-11T12:12:00.000Z'),
+          ('hei','Hei',50,'chat message','eventsub','2026-12-11T11:59:59.000Z'),
+          ('viewer','Viewer',100,'chat message','eventsub','2026-12-11T12:12:00.000Z');
+        """)
+        source=(ROOT/"src/index.ts").read_text(encoding="utf-8")
+        start=source.split('function accrualStreamStart',1)[1].split('env.DB.prepare("',1)[1].split('").bind',1)[0]
+        end=source.split('function accrualStreamEnd',1)[1].split('env.DB.prepare(`',1)[1].split('`).bind',1)[0]
+        totals=source.split('async function apiAccrualHistory',1)[1].split('env.DB.prepare(`SELECT LOWER(login)',1)[1].split('`).bind',1)[0]
+        db.execute(start,('2026-12-11T12:00:00Z',))
+        db.execute(end,('2026-12-11T13:00:00.000Z',))
+        db.execute(end,('2026-12-11T13:05:00.000Z',))
+        window=db.execute('SELECT started_at_utc,ended_at_utc FROM accrual_streams').fetchone()
+        self.assertEqual(window,('2026-12-11T12:00:00.000Z','2026-12-11T13:00:00.000Z'))
+        self.assertEqual(db.execute('SELECT LOWER(login)'+totals,window).fetchall(),[('hei','Hei',2000,50,2050),('viewer','Viewer',0,100,100)])
 if __name__=="__main__": unittest.main()

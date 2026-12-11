@@ -139,7 +139,7 @@ async function cloudStatus(env: Env) {
     if (parsed && typeof parsed === "object") pendingPresence = parsed as PendingPresenceState;
   } catch {}
   return {
-    ok: true, service: "YURA Cloud", version: "3.2.8", regular_commands_ready: true,
+    ok: true, service: "YURA Cloud", version: "3.3.173", regular_commands_ready: true,
     stream_live: live, stream_started_at_utc: meta.get("stream_started_at_utc") || null,
     last_presence_sample_utc: pendingPresence?.last_sample_utc || meta.get("last_presence_sample_utc") || null,
     present_count: Math.max(0, Number(pendingPresence?.present_count ?? meta.get("presence_count") ?? 0) || 0),
@@ -2305,7 +2305,8 @@ async function awardExpForChat(env: Env, event: TwitchChatEvent, login: string) 
       await env.DB.batch([
         env.DB.prepare("INSERT INTO meta(key,value) VALUES('stream_live','1') ON CONFLICT(key) DO UPDATE SET value='1'"),
         env.DB.prepare("INSERT INTO meta(key,value) VALUES('stream_started_at_utc',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
-          .bind(startedAt)
+          .bind(startedAt),
+        accrualStreamStart(env,startedAt)
       ]);
       meta.set('stream_live','1');
       meta.set('stream_started_at_utc',startedAt);
@@ -2401,6 +2402,49 @@ async function qualifiedChatters(env:Env,viewers:any[]):Promise<any[]>{
   return viewers.filter(v=>qualificationFromBatch(env,batch,norm(String(v?.user_login??"")),String(v?.user_id??"")));
 }
 
+// History reuses existing transactions; no polling or per-viewer writes.
+function accrualStreamStart(env: Env, startedAt: string) {
+  return env.DB.prepare("INSERT OR IGNORE INTO accrual_streams(started_at_utc) SELECT strftime('%Y-%m-%dT%H:%M:%fZ',?1) WHERE strftime('%Y-%m-%dT%H:%M:%fZ',?1) IS NOT NULL").bind(startedAt);
+}
+
+function accrualStreamEnd(env: Env, endedAt: string) {
+  return env.DB.prepare(`INSERT INTO accrual_streams(started_at_utc,ended_at_utc)
+    SELECT strftime('%Y-%m-%dT%H:%M:%fZ',value),?1 FROM meta
+    WHERE key='stream_started_at_utc' AND value<>'' AND strftime('%Y-%m-%dT%H:%M:%fZ',value) IS NOT NULL
+    ON CONFLICT(started_at_utc) DO UPDATE SET ended_at_utc=COALESCE(accrual_streams.ended_at_utc,excluded.ended_at_utc)`).bind(endedAt);
+}
+
+async function apiAccrualHistory(req: Request, env: Env) {
+  if (!await requireBroadcasterToken(req,env)) return json({error:"unauthorized"},401);
+  const meta = await env.DB.prepare("SELECT key,value FROM meta WHERE key IN ('stream_live','stream_started_at_utc')").all<{key:string,value:string}>();
+  const values = new Map((meta.results??[]).map(r=>[r.key,r.value] as [string,string]));
+  const raw = values.get("stream_started_at_utc") || "";
+  const liveKey = values.get("stream_live")==="1" && Number.isFinite(Date.parse(raw)) ? new Date(raw).toISOString() : "";
+  const key = new URL(req.url).searchParams.get("stream") || "";
+  if (!key) {
+    const rows = await env.DB.prepare("SELECT started_at_utc,ended_at_utc FROM accrual_streams ORDER BY started_at_utc DESC LIMIT 60").all<any>();
+    const sessions = (rows.results??[]).map(r=>({started_at_utc:String(r.started_at_utc),ended_at_utc:r.ended_at_utc??null,live:String(r.started_at_utc)===liveKey}));
+    if (liveKey && !sessions.some(r=>r.started_at_utc===liveKey))
+      sessions.unshift({started_at_utc:liveKey,ended_at_utc:null,live:true});
+    return json({ok:true,sessions});
+  }
+  if (!Number.isFinite(Date.parse(key)) || new Date(key).toISOString()!==key) return json({error:"invalid stream"},400);
+  const row = await env.DB.prepare("SELECT ended_at_utc FROM accrual_streams WHERE started_at_utc=?1").bind(key).first<{ended_at_utc:string|null}>();
+  const live = key===liveKey;
+  if (!live && !row?.ended_at_utc) return json({error:"Stream end unavailable; no estimated totals are shown."},404);
+  const until = live ? nowIso() : row!.ended_at_utc!;
+  const totals = await env.DB.prepare(`SELECT LOWER(login) AS login,
+    MAX(display_name) AS display_name,
+    SUM(CASE WHEN reason='presence accrual' THEN delta ELSE 0 END) AS watch_points,
+    SUM(CASE WHEN reason='chat message' THEN delta ELSE 0 END) AS chat_points,
+    SUM(delta) AS total_points
+    FROM transactions
+    WHERE created_at_utc>=?1 AND created_at_utc<=?2 AND delta>0 AND login<>''
+      AND ((reason='presence accrual' AND source='cloud-cron') OR (reason='chat message' AND source='eventsub'))
+    GROUP BY LOWER(login) ORDER BY total_points DESC,login`).bind(key,until).all<any>();
+  return json({ok:true,live,rows:totals.results??[]});
+}
+
 async function handleChatMessage(env: Env, event: TwitchChatEvent) {
   const login = norm(event.chatter_user_login);
   if (!login || event.chatter_user_id === env.TWITCH_BOT_USER_ID) return;
@@ -2427,12 +2471,13 @@ async function handleChatMessage(env: Env, event: TwitchChatEvent) {
       await env.DB.prepare("UPDATE cloud_timers SET chat_count=chat_count+1 WHERE enabled=1").run();
     // The fifth distinct message itself unlocks automatic earnings.
     const newMessage=await countStatisticsChat(env,event,login);
-    if(newMessage && await viewerQualification(env,login,event.chatter_user_id)){
+    const isAccrualBroadcaster = event.chatter_user_id === env.TWITCH_BROADCASTER_ID;
+    if(newMessage && (isAccrualBroadcaster || await viewerQualification(env,login,event.chatter_user_id))){
       await ensureAccount(env, event.chatter_user_id, login, event.chatter_user_name);
-      await awardExpForChat(env, event, login);
+      if (!isAccrualBroadcaster) await awardExpForChat(env, event, login);
       const pointsBlacklist = await loadPointsBlacklist(env);
       const chatPoints = (await loadPointsRates(env)).chat_message;
-      if (!pointsBlacklist.has(login) && chatPoints > 0)
+      if ((isAccrualBroadcaster || !pointsBlacklist.has(login)) && chatPoints > 0)
         await addPoints(env, event.chatter_user_id, login, event.chatter_user_name, chatPoints, "chat message", "eventsub");
     }
   } catch (e) {
@@ -2446,7 +2491,7 @@ async function handleChatMessage(env: Env, event: TwitchChatEvent) {
   }
 }
 
-async function getLiveStreamState(env: Env): Promise<{ live:boolean; startedAt:string }> {
+async function getLiveStreamState(env: Env): Promise<{ live:boolean; startedAt:string; login:string; displayName:string }> {
   // A user token is valid for Get Streams; using the bot OAuth token here keeps
   // presence/watchtime sampling alive even if app-token creation is unavailable.
   const res = await twitchApi(env, `https://api.twitch.tv/helix/streams?user_id=${encodeURIComponent(env.TWITCH_BROADCASTER_ID)}`, {}, "bot");
@@ -2455,7 +2500,9 @@ async function getLiveStreamState(env: Env): Promise<{ live:boolean; startedAt:s
   const stream = Array.isArray(data.data) && data.data.length ? data.data[0] : null;
   return {
     live: !!stream,
-    startedAt: stream?.started_at ? String(stream.started_at) : ""
+    startedAt: stream?.started_at ? String(stream.started_at) : "",
+    login: norm(String(stream?.user_login ?? "")),
+    displayName: String(stream?.user_name ?? stream?.user_login ?? "")
   };
 }
 
@@ -2530,9 +2577,10 @@ async function flushPendingPresence(env: Env, pending: PendingPresenceState, flu
     const login = norm(loginRaw);
     let seconds = Math.max(0, Math.trunc(Number(user.seconds) || 0));
     if (!login || seconds <= 0) continue;
+    const isAccrualBroadcaster = user.user_id === env.TWITCH_BROADCASTER_ID;
     const qualification=qualificationFromBatch(env,qualificationRows,login,user.user_id);
-    if(!qualification)continue;
-    const since=Date.parse(qualification.qualified_at);
+    if(!isAccrualBroadcaster && !qualification)continue;
+    const since=Date.parse(qualification?.qualified_at ?? "");
     if(Number.isFinite(since)){
       const until=Date.parse(user.last_seen_utc||flushAt);
       seconds=Math.min(seconds,Math.max(0,Math.floor((until-since)/1000)));
@@ -2546,7 +2594,8 @@ async function flushPendingPresence(env: Env, pending: PendingPresenceState, flu
     let rate=tier==="3000"?rates.tier3_per_10m:tier==="2000"?rates.tier2_per_10m:tier==="1000"?rates.tier1_per_10m:rates.base_per_10m;
     if(roles?.vips.has("id:"+user.user_id)||roles?.vips.has("login:"+login))rate+=rates.vip_bonus_per_10m;
     if(roles?.moderators.has("id:"+user.user_id)||roles?.moderators.has("login:"+login))rate+=rates.mod_bonus_per_10m;
-    const effectiveRate = pointsBlacklist.has(login) ? 0 : rate;
+    // The channel owner receives the base rate, without self-sub or role bonuses.
+    const effectiveRate = isAccrualBroadcaster ? rates.base_per_10m : pointsBlacklist.has(login) ? 0 : rate;
     const scaled = remainder + seconds * effectiveRate;
     const award = Math.floor(scaled / 600);
     const nextRemainder = scaled % 600;
@@ -2646,6 +2695,7 @@ async function samplePresence(env: Env, flushAccounts: boolean) {
     }
     if (wasLive) {
       await env.DB.batch([
+        accrualStreamEnd(env,nowIso()),
         env.DB.prepare("INSERT INTO meta(key,value) VALUES('stream_live','0') ON CONFLICT(key) DO UPDATE SET value='0'"),
         env.DB.prepare("INSERT INTO meta(key,value) VALUES('stream_started_at_utc','') ON CONFLICT(key) DO UPDATE SET value=''"),
         env.DB.prepare("INSERT INTO meta(key,value) VALUES('presence_count','0') ON CONFLICT(key) DO UPDATE SET value='0'")
@@ -2655,22 +2705,32 @@ async function samplePresence(env: Env, flushAccounts: boolean) {
   }
 
   if ((await getMetaValue(env, "stream_live")) !== "1") await setMeta(env, "stream_live", "1");
-  if (streamState.startedAt && (await getMetaValue(env, "stream_started_at_utc")) !== streamState.startedAt)
-    await setMeta(env, "stream_started_at_utc", streamState.startedAt);
+  if (streamState.startedAt && (await getMetaValue(env, "stream_started_at_utc")) !== streamState.startedAt) {
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO meta(key,value) VALUES('stream_started_at_utc',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(streamState.startedAt),
+      accrualStreamStart(env,streamState.startedAt)
+    ]);
+  }
 
   const url = `https://api.twitch.tv/helix/chat/chatters?broadcaster_id=${encodeURIComponent(env.TWITCH_BROADCASTER_ID)}&moderator_id=${encodeURIComponent(env.TWITCH_BOT_USER_ID)}&first=1000`;
   const res = await twitchApi(env, url, {}, "bot");
   if (!res.ok) throw new Error(`Get Chatters ${res.status}: ${await res.text()}`);
   const data:any = await res.json();
   const viewers:any[] = Array.isArray(data.data) ? data.data : [];
+  // The broadcaster is present whenever Twitch confirms their stream is LIVE.
+  // Reuse Get Streams data; no extra Twitch API call.
+  if (streamState.login && env.TWITCH_BROADCASTER_ID &&
+      !viewers.some(v=>String(v.user_id)===env.TWITCH_BROADCASTER_ID))
+    viewers.push({user_id:env.TWITCH_BROADCASTER_ID,user_login:streamState.login,user_name:streamState.displayName||streamState.login});
   let presentCount = 0;
   const qualificationRows=await qualificationBatch(env,viewers.map(v=>({login:norm(v.user_login??""),userId:String(v.user_id??"")})));
 
   for (const v of viewers) {
     const login = norm(v.user_login ?? "");
     if (!login || v.user_id === env.TWITCH_BOT_USER_ID) continue;
+    const isAccrualBroadcaster = String(v.user_id??"") === env.TWITCH_BROADCASTER_ID;
     const qualification=qualificationFromBatch(env,qualificationRows,login,String(v.user_id??""));
-    if(!qualification){delete pending.users[login];continue;}
+    if(!isAccrualBroadcaster && !qualification){delete pending.users[login];continue;}
     presentCount++;
     const current = pending.users[login] ?? {
       user_id: String(v.user_id ?? ""),
@@ -2680,9 +2740,11 @@ async function samplePresence(env: Env, flushAccounts: boolean) {
     };
     current.user_id = String(v.user_id ?? current.user_id ?? "");
     current.display_name = String(v.user_name ?? current.display_name ?? login);
-    const qualifiedAt=Date.parse(qualification.qualified_at);
+    const qualifiedAt=Date.parse(qualification?.qualified_at ?? "");
+    const streamStart=Date.parse(streamState.startedAt);
+    const windowElapsed=Number.isFinite(streamStart) ? Math.min(elapsed,Math.max(0,Math.floor((now.getTime()-streamStart)/1000))) : elapsed;
     const allowedElapsed=Number.isFinite(qualifiedAt)
-      ? Math.min(elapsed,Math.max(0,Math.floor((now.getTime()-qualifiedAt)/1000))) : elapsed;
+      ? Math.min(windowElapsed,Math.max(0,Math.floor((now.getTime()-qualifiedAt)/1000))) : windowElapsed;
     if (allowedElapsed > 0) current.seconds = Math.max(0, Math.trunc(Number(current.seconds) || 0)) + allowedElapsed;
     current.last_seen_utc = nowText;
     pending.users[login] = current;
@@ -4018,9 +4080,11 @@ async function resolveCloudStreamMetadata(env: Env, broadcasterId: string, login
 }
 
 async function handleCloudStreamOnline(env: Env, event:any) {
+  const startedAt = String(event?.started_at ?? nowIso());
   await env.DB.batch([
+    accrualStreamStart(env,startedAt),
     env.DB.prepare("INSERT INTO meta(key,value) VALUES('stream_live','1') ON CONFLICT(key) DO UPDATE SET value='1'"),
-    env.DB.prepare("INSERT INTO meta(key,value) VALUES('stream_started_at_utc',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(String(event?.started_at ?? nowIso())),
+    env.DB.prepare("INSERT INTO meta(key,value) VALUES('stream_started_at_utc',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(startedAt),
     env.DB.prepare("INSERT INTO meta(key,value) VALUES('cloud_stream_last_event_utc',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(nowIso())
   ]);
   if (!await cloudFlag(env,"cloud_stream_events_enabled",true)) return;
@@ -4052,6 +4116,7 @@ async function handleCloudStreamOffline(env: Env, event:any) {
   // Flush the final partial presence window immediately on Twitch stream.offline.
   await flushPresenceOnStreamEnd(env);
   await env.DB.batch([
+    accrualStreamEnd(env,nowIso()),
     env.DB.prepare("INSERT INTO meta(key,value) VALUES('stream_live','0') ON CONFLICT(key) DO UPDATE SET value='0'"),
     env.DB.prepare("INSERT INTO meta(key,value) VALUES('stream_started_at_utc','') ON CONFLICT(key) DO UPDATE SET value=''"),
     env.DB.prepare("INSERT INTO meta(key,value) VALUES('presence_count','0') ON CONFLICT(key) DO UPDATE SET value='0'"),
@@ -4262,13 +4327,14 @@ export default {
         // Tiny D1 probe: unlike /api/status this does not scan application tables, but it
         // still detects quota exhaustion / D1 outages so Desktop can switch to local fallback.
         await env.DB.prepare("SELECT 1 AS ok").first();
-        return json({ ok:true, service:"YURA Cloud", version:"3.3.102", mode:"minimal", message:"READY" });
+        return json({ ok:true, service:"YURA Cloud", version:"3.3.173", mode:"minimal", message:"READY" });
       } catch (e:any) {
-        return json({ ok:false, service:"YURA Cloud", version:"3.3.102", mode:"minimal", message:`D1 unavailable: ${String(e?.message ?? e)}` }, 503);
+        return json({ ok:false, service:"YURA Cloud", version:"3.3.173", mode:"minimal", message:`D1 unavailable: ${String(e?.message ?? e)}` }, 503);
       }
     }
     if (url.pathname === "/api/status" && req.method === "GET") return json(await cloudStatus(env));
     if (url.pathname === "/api/accounts" && req.method === "GET") return readSharedSnapshot(env,"accounts",()=>apiAccounts(env));
+    if (url.pathname === "/api/accrual-history" && req.method === "GET") return apiAccrualHistory(req,env);
     if (url.pathname === "/api/points-rates" && (req.method === "GET" || req.method === "PUT")) return handlePointsRates(req,env);
     if (url.pathname === "/api/exp-settings" && req.method === "GET") return apiExpSettings(env);
     if (url.pathname === "/api/public-rewards" && req.method === "GET") return apiPublicRewardRules(env);
@@ -4342,7 +4408,7 @@ export default {
       }
       return new Response("ok",{status:202});
     }
-    return json({ service:"YURA Cloud", version:"3.3.102", endpoints:["/health","/api/status","/api/accounts","/api/points-reset","/api/leaderboard-revision","/api/leaderboard","/api/levels-revision","/api/levels","/api/discord-member-check","/api/command-settings","/api/discord-member-leave-settings","/api/oauth-sync","/api/community-watch-settings","/api/cloud-runtime-settings","/api/death-state","/api/dashboard","/eventsub"] });
+    return json({ service:"YURA Cloud", version:"3.3.173", endpoints:["/health","/api/status","/api/accounts","/api/points-reset","/api/leaderboard-revision","/api/leaderboard","/api/levels-revision","/api/levels","/api/discord-member-check","/api/command-settings","/api/discord-member-leave-settings","/api/oauth-sync","/api/community-watch-settings","/api/cloud-runtime-settings","/api/death-state","/api/dashboard","/eventsub"] });
     })();
     } finally { nativeCtx.waitUntil(Promise.allSettled(pending).then(()=>scope.finish())); }
   },
