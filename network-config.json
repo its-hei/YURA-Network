@@ -1,6 +1,6 @@
 {
   "schemaVersion": 4,
-  "updatedAt": "2026-12-20T18:34:11.0627229\u002B01:00",
+  "updatedAt": "2026-12-25T18:45:54.0954557\u002B01:00",
   "timeZone": "Europe/Warsaw",
   "anchorMonday": "2026-09-28",
   "anchorShift": "RANO",
@@ -176,9 +176,9 @@
     "2026-12-20": {
       "templateGenerated": false,
       "enabled": false,
-      "start": "18:30",
-      "end": "20:30",
-      "category": "FFXIV",
+      "start": "",
+      "end": "",
+      "category": "",
       "artUrl": "",
       "special": false,
       "note": ""
@@ -186,39 +186,9 @@
     "2026-12-21": {
       "templateGenerated": false,
       "enabled": true,
-      "start": "18:00",
-      "end": "20:30",
-      "category": "FFXIV",
-      "artUrl": "",
-      "special": false,
-      "note": ""
-    },
-    "2026-12-22": {
-      "templateGenerated": true,
-      "enabled": true,
-      "start": "18:00",
-      "end": "20:30",
-      "category": "FFXIV",
-      "artUrl": "",
-      "special": false,
-      "note": ""
-    },
-    "2026-12-23": {
-      "templateGenerated": true,
-      "enabled": true,
-      "start": "18:00",
-      "end": "20:30",
-      "category": "FFXIV",
-      "artUrl": "",
-      "special": false,
-      "note": ""
-    },
-    "2026-12-24": {
-      "templateGenerated": true,
-      "enabled": true,
-      "start": "18:00",
-      "end": "20:30",
-      "category": "FFXIV",
+      "start": "",
+      "end": "",
+      "category": "",
       "artUrl": "",
       "special": false,
       "note": ""
@@ -4168,6 +4138,56 @@
       "enabled": true,
       "start": "18:30",
       "end": "20:30",
+      "category": "FFXIV",
+      "artUrl": "",
+      "special": false,
+      "note": ""
+    },
+    "2028-01-24": {
+      "templateGenerated": true,
+      "enabled": false,
+      "start": "18:00",
+      "end": "20:30",
+      "category": "FFXIV",
+      "artUrl": "",
+      "special": false,
+      "note": ""
+    },
+    "2028-01-25": {
+      "templateGenerated": true,
+      "enabled": true,
+      "start": "18:00",
+      "end": "20:30",
+      "category": "FFXIV",
+      "artUrl": "",
+      "special": false,
+      "note": ""
+    },
+    "2028-01-26": {
+      "templateGenerated": true,
+      "enabled": true,
+      "start": "18:00",
+      "end": "20:30",
+      "category": "FFXIV",
+      "artUrl": "",
+      "special": false,
+      "note": ""
+    },
+    "2028-01-27": {
+      "templateGenerated": true,
+      "enabled": true,
+      "start": "18:00",
+      "end": "20:30",
+      "category": "FFXIV",
+      "artUrl": "",
+      "special": false,
+      "note": ""
+    },
+    "2028-01-28": {
+      "templateGenerated": true,
+      "enabled": true,
+      "start": "19:00",
+      "end": "23:00",
       "category": "FFXIV",
       "artUrl": "",
       "special": false,
