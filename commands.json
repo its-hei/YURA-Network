@@ -253,6 +253,120 @@
     "source": "YURA"
   },
   {
+    "command": "!sr",
+    "aliases": [],
+    "permission": "Followers",
+    "usage": "!sr",
+    "description": "Music command \u2022 !sr",
+    "category": "MUSIC",
+    "source": "YURA"
+  },
+  {
+    "command": "!song",
+    "aliases": [],
+    "permission": "Everyone",
+    "usage": "!song",
+    "description": "Music command \u2022 !song",
+    "category": "MUSIC",
+    "source": "YURA"
+  },
+  {
+    "command": "!queue",
+    "aliases": [],
+    "permission": "Everyone",
+    "usage": "!queue",
+    "description": "Music command \u2022 !queue",
+    "category": "MUSIC",
+    "source": "YURA"
+  },
+  {
+    "command": "!start",
+    "aliases": [
+      "!play"
+    ],
+    "permission": "Editors",
+    "usage": "!start",
+    "description": "Music command \u2022 !start",
+    "category": "MUSIC",
+    "source": "YURA"
+  },
+  {
+    "command": "!pause",
+    "aliases": [],
+    "permission": "Editors",
+    "usage": "!pause",
+    "description": "Music command \u2022 !pause",
+    "category": "MUSIC",
+    "source": "YURA"
+  },
+  {
+    "command": "!stop",
+    "aliases": [],
+    "permission": "Editors",
+    "usage": "!stop",
+    "description": "Music command \u2022 !stop",
+    "category": "MUSIC",
+    "source": "YURA"
+  },
+  {
+    "command": "!restart",
+    "aliases": [],
+    "permission": "Editors",
+    "usage": "!restart",
+    "description": "Music command \u2022 !restart",
+    "category": "MUSIC",
+    "source": "YURA"
+  },
+  {
+    "command": "!skip",
+    "aliases": [],
+    "permission": "Editors",
+    "usage": "!skip",
+    "description": "Music command \u2022 !skip",
+    "category": "MUSIC",
+    "source": "YURA"
+  },
+  {
+    "command": "!vol up",
+    "aliases": [
+      "!volume up"
+    ],
+    "permission": "Editors",
+    "usage": "!vol up",
+    "description": "Music command \u2022 !vol up",
+    "category": "MUSIC",
+    "source": "YURA"
+  },
+  {
+    "command": "!vol down",
+    "aliases": [
+      "!volume down"
+    ],
+    "permission": "Editors",
+    "usage": "!vol down",
+    "description": "Music command \u2022 !vol down",
+    "category": "MUSIC",
+    "source": "YURA"
+  },
+  {
+    "command": "!sr on",
+    "aliases": [],
+    "permission": "Editors",
+    "usage": "!sr on",
+    "description": "Music command \u2022 !sr on",
+    "category": "MUSIC",
+    "source": "YURA"
+  },
+  {
+    "command": "!sr off",
+    "aliases": [],
+    "permission": "Editors",
+    "usage": "!sr off",
+    "description": "Music command \u2022 !sr off",
+    "category": "MUSIC",
+    "source": "YURA"
+  },
+  {
     "command": "!ref",
     "aliases": [
       "!raf"
