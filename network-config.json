@@ -1,6 +1,6 @@
 {
   "schemaVersion": 4,
-  "updatedAt": "2026-12-25T18:45:54.0954557\u002B01:00",
+  "updatedAt": "2026-12-28T16:56:17.8872728\u002B01:00",
   "timeZone": "Europe/Warsaw",
   "anchorMonday": "2026-09-28",
   "anchorShift": "RANO",
@@ -20,7 +20,7 @@
   "saturdayEnd": "23:00",
   "sundayStart": "17:00",
   "sundayEnd": "19:30",
-  "publicLayout": "SLIM",
+  "publicLayout": "CLASSIC",
   "publicScheduleVisible": true,
   "discordScheduleVisible": true,
   "levelsBarStyle": "MODERN",
@@ -189,36 +189,6 @@
       "start": "",
       "end": "",
       "category": "",
-      "artUrl": "",
-      "special": false,
-      "note": ""
-    },
-    "2026-12-25": {
-      "templateGenerated": true,
-      "enabled": true,
-      "start": "19:00",
-      "end": "23:00",
-      "category": "FFXIV",
-      "artUrl": "",
-      "special": false,
-      "note": ""
-    },
-    "2026-12-26": {
-      "templateGenerated": true,
-      "enabled": true,
-      "start": "19:00",
-      "end": "23:00",
-      "category": "FFXIV",
-      "artUrl": "",
-      "special": false,
-      "note": ""
-    },
-    "2026-12-27": {
-      "templateGenerated": true,
-      "enabled": true,
-      "start": "18:00",
-      "end": "20:30",
-      "category": "FFXIV",
       "artUrl": "",
       "special": false,
       "note": ""
@@ -4188,6 +4158,36 @@
       "enabled": true,
       "start": "19:00",
       "end": "23:00",
+      "category": "FFXIV",
+      "artUrl": "",
+      "special": false,
+      "note": ""
+    },
+    "2028-01-29": {
+      "templateGenerated": true,
+      "enabled": true,
+      "start": "19:00",
+      "end": "23:00",
+      "category": "FFXIV",
+      "artUrl": "",
+      "special": false,
+      "note": ""
+    },
+    "2028-01-30": {
+      "templateGenerated": true,
+      "enabled": true,
+      "start": "18:00",
+      "end": "20:30",
+      "category": "FFXIV",
+      "artUrl": "",
+      "special": false,
+      "note": ""
+    },
+    "2028-01-31": {
+      "templateGenerated": true,
+      "enabled": false,
+      "start": "17:30",
+      "end": "19:30",
       "category": "FFXIV",
       "artUrl": "",
       "special": false,
