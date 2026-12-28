@@ -1162,7 +1162,8 @@ function yuraScheduleMinutes(text) {
 }
 
 function yuraScheduleFormatMinutes(total) {
-  if (total == null) return "";
+  if (total == null) return "?";
+  total = ((total % 1440) + 1440) % 1440;
   return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
 }
 
@@ -1220,8 +1221,11 @@ function yuraScheduleResolveDay(dayUtc, dayIndex, shift) {
   let start = yuraScheduleMinutes(override.start);
   let end = yuraScheduleMinutes(override.end);
   if (start == null) start = window.start;
-  if (end == null) end = window.end;
-  if (!enabled || start == null || end == null || end <= start) {
+  const openEnded = override.openEnded === true;
+  if (openEnded) end = null;
+  else if (end == null) end = window.end;
+  if (start != null && end != null && end < start) end += 1440;
+  if (!enabled || start == null || (!openEnded && (end == null || end === start))) {
     enabled = false;
     start = null;
     end = null;
@@ -1230,7 +1234,7 @@ function yuraScheduleResolveDay(dayUtc, dayIndex, shift) {
   const category = String(override.category || weekly.category || yuraScheduleConfig.defaultCategory || "STREAM").trim() || "STREAM";
   const artUrl = enabled ? String(override.artUrl || yuraScheduleArtForCategory(category) || "").trim() : "";
   return {
-    key, enabled, start, end,
+    key, enabled, start, end, openEnded,
     label: enabled ? `${yuraScheduleFormatMinutes(start)}\u2013${yuraScheduleFormatMinutes(end)}` : "OFF",
     category,
     artUrl,
@@ -1262,6 +1266,18 @@ function yuraScheduleBuildDays(now) {
     days.push({ dayUtc, dayIndex, shift, offset, ...yuraScheduleResolveDay(dayUtc, dayIndex, shift) });
   }
   return days;
+}
+
+// The interval can cross midnight; use yesterday only while its known end is still ahead.
+function yuraScheduleNextDay(days, now) {
+  const minutes = now.hour * 60 + now.minute;
+  const yesterday = Date.UTC(now.year, now.month - 1, now.day) - YURA_SCHEDULE_DAY_MS;
+  const dayIndex = (new Date(yesterday).getUTCDay() + 6) % 7;
+  const shift = yuraScheduleShiftForMonday(yesterday - dayIndex * YURA_SCHEDULE_DAY_MS);
+  const previous = yuraScheduleResolveDay(yesterday, dayIndex, shift);
+  if (previous.enabled && previous.end != null && previous.end > 1440 + minutes)
+    return { ...previous, dayIndex, offset: -1 };
+  return days.find(day => day.enabled && (day.offset > 0 || minutes < (day.end ?? day.start)));
 }
 
 function yuraScheduleEnsureStyles(layout) {
@@ -1453,7 +1469,7 @@ function yuraScheduleApplyClassicArts(host) {
 function yuraScheduleClassicCardHtml(day, now) {
   const isToday = day.key === now.dateKey;
   const minutes = now.hour * 60 + now.minute;
-  const liveNow = isToday && day.enabled && minutes >= day.start && minutes < day.end;
+  const liveNow = isToday && day.enabled && minutes >= day.start && day.end != null && minutes < day.end;
   const weekend = day.dayIndex === 5 || day.dayIndex === 6;
   const classes = ["schedule-calendar-card"];
   if (!day.enabled) classes.push("off");
@@ -1496,7 +1512,7 @@ function renderYuraLiveScheduleClassic() {
   
   const now = yuraScheduleWarsawNowParts();
   const days = yuraScheduleBuildDays(now);
-  const next = days.find(day => day.enabled && (day.offset > 0 || now.hour * 60 + now.minute < day.end));
+  const next = yuraScheduleNextDay(days, now);
   const nextLabel = next ? `${next.offset === 0 ? "DZI\u015A" : YURA_SCHEDULE_DAY_NAMES[next.dayIndex]} \u2022 ${next.label} \u2022 ${next.category}` : "\u2014";
   const updated = String(yuraScheduleConfig.updatedAt || "").trim();
   let updatedLabel = "AUTO CONFIG";
@@ -1539,7 +1555,7 @@ function yuraScheduleCategoryColor(category) {
 function yuraScheduleModernCardHtml(day, now) {
   const isToday = day.key === now.dateKey;
   const minutes = now.hour * 60 + now.minute;
-  const liveNow = isToday && day.enabled && minutes >= day.start && minutes < day.end;
+  const liveNow = isToday && day.enabled && minutes >= day.start && day.end != null && minutes < day.end;
   const classes = ["schedule-calendar-card"];
   if (!day.enabled) classes.push("off");
   if (isToday) classes.push("today");
@@ -1571,7 +1587,7 @@ function renderYuraLiveScheduleModern() {
   if (!host) return;
   const now = yuraScheduleWarsawNowParts();
   const days = yuraScheduleBuildDays(now);
-  const next = days.find(day => day.enabled && (day.offset > 0 || now.hour * 60 + now.minute < day.end));
+  const next = yuraScheduleNextDay(days, now);
   const nextLabel = next ? `${next.offset === 0 ? "DZIŚ" : YURA_SCHEDULE_DAY_NAMES[next.dayIndex]} · ${next.label} · ${next.category}` : "Brak zaplanowanych transmisji";
   const weeks = Array.from({ length: 5 }, (_, index) => days.slice(index * 5, index * 5 + 5));
   const expanded = new Set(Array.from(host.querySelectorAll(".schedule-calendar-week[open]")).map(el => el.dataset.block).filter(Boolean));
