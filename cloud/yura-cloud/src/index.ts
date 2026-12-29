@@ -139,7 +139,7 @@ async function cloudStatus(env: Env) {
     if (parsed && typeof parsed === "object") pendingPresence = parsed as PendingPresenceState;
   } catch {}
   return {
-    ok: true, service: "YURA Cloud", version: "3.3.173", regular_commands_ready: true,
+    ok: true, service: "YURA Cloud", version: "3.3.174", regular_commands_ready: true,
     stream_live: live, stream_started_at_utc: meta.get("stream_started_at_utc") || null,
     last_presence_sample_utc: pendingPresence?.last_sample_utc || meta.get("last_presence_sample_utc") || null,
     present_count: Math.max(0, Number(pendingPresence?.present_count ?? meta.get("presence_count") ?? 0) || 0),
@@ -2161,6 +2161,7 @@ async function apiExpSettings(env: Env) {
   return json({
     ok:true,
     ...base,
+    message_cooldown_seconds: 60,
     watchtime_per_10m: Math.max(0, Math.trunc(Number(raw?.watchtime_per_10m ?? 0) || 0)),
     sub_t1: Math.max(0, Math.trunc(Number(raw?.sub_t1 ?? 1000) || 0)),
     sub_t2: Math.max(0, Math.trunc(Number(raw?.sub_t2 ?? 2000) || 0)),
@@ -2288,7 +2289,7 @@ async function handleExpSettings(req: Request, env: Env) {
     per_level: 1000
   };
   await setMeta(env, "exp_settings_json", JSON.stringify(settings));
-  return json({ok:true, ...settings, curve:"tibia"});
+  return json({ok:true, ...settings, message_cooldown_seconds:60, curve:"tibia"});
 }
 
 async function awardExpForChat(env: Env, event: TwitchChatEvent, login: string) {
@@ -2337,25 +2338,55 @@ async function awardExpForChat(env: Env, event: TwitchChatEvent, login: string) 
     } catch {}
   }
 
-  const current = await env.DB.prepare(`SELECT exp,exp_stream,exp_stream_key,last_exp_message_id FROM accounts WHERE login=?1 LIMIT 1`)
-    .bind(login).first<any>();
-  if (messageId && String(current?.last_exp_message_id ?? '') === messageId) return;
-  const totalBefore = Math.max(0, Number(current?.exp ?? 0) || 0);
-  const first = String(current?.exp_stream_key ?? '') !== streamKey;
-  const streamBefore = first ? 0 : Math.max(0, Number(current?.exp_stream ?? 0) || 0);
-  const award = settings.per_message + (first ? settings.first_message_bonus : 0);
-  if (award <= 0) return;
-  const totalAfter = totalBefore + award;
-  const streamAfter = streamBefore + award;
-  await ensureMonthlyLevelProgress(env);
-  const levelUp = tibiaLevelForExp(totalAfter) > tibiaLevelForExp(totalBefore);
+  // Only accepted chat awards advance this rolling cooldown, never watchtime,
+  // rejected messages or ordinary YURA Points. The first chat of a new stream
+  // is independently eligible for the existing first-message bonus.
+  if (!messageId) return;
   const now = nowIso();
-  // A newly seen viewer gets a keyed baseline captured before this EXP award.
-  await env.DB.prepare(`INSERT OR IGNORE INTO vip_monthly_levels(month_key,login,base_exp,created_at_utc)
-    VALUES(?1,?2,?3,?4)`)
-    .bind(monthKeyWarsaw(),login,totalBefore,now).run();
-  await env.DB.prepare(`UPDATE accounts SET exp=?1,exp_stream=?2,exp_stream_key=?3,last_level_up_utc=CASE WHEN ?4=1 THEN ?5 ELSE last_level_up_utc END,last_exp_message_id=CASE WHEN ?6<>'' THEN ?6 ELSE last_exp_message_id END,last_write_utc=?5 WHERE login=?7`)
-    .bind(totalAfter, streamAfter, streamKey, levelUp ? 1 : 0, now, messageId, login).run();
+  const nowMs = Date.parse(now);
+  let monthPrepared = false;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const current = await env.DB.prepare(`SELECT exp,exp_stream,exp_stream_key,last_exp_message_id,last_exp_chat_awarded_at_utc,last_exp_chat_stream_key FROM accounts WHERE login=?1 LIMIT 1`)
+      .bind(login).first<any>();
+    if (!current || String(current.last_exp_message_id ?? '') === messageId) return;
+    const previousAward = String(current.last_exp_chat_awarded_at_utc ?? '');
+    const previousStream = String(current.last_exp_chat_stream_key ?? '');
+    const previousMs = Date.parse(previousAward);
+    const first = previousStream !== streamKey;
+    // Out-of-order work cannot move the durable cooldown backwards.
+    if (Number.isFinite(previousMs) && (nowMs < previousMs || (!first && nowMs - previousMs < 60000))) return;
+    const totalBefore = Math.max(0,Number(current.exp ?? 0) || 0);
+    const streamKeyBefore = String(current.exp_stream_key ?? '');
+    const storedStreamExp = Math.max(0,Number(current.exp_stream ?? 0) || 0);
+    const streamBefore = streamKeyBefore === streamKey ? storedStreamExp : 0;
+    const award = settings.per_message + (first ? settings.first_message_bonus : 0);
+    if (award <= 0) return;
+    if (!monthPrepared) {
+      await ensureMonthlyLevelProgress(env);
+      monthPrepared = true;
+    }
+    await env.DB.prepare(`INSERT OR IGNORE INTO vip_monthly_levels(month_key,login,base_exp,created_at_utc)
+      VALUES(?1,?2,?3,?4)`).bind(monthKeyWarsaw(new Date(now)),login,totalBefore,now).run();
+    const totalAfter = totalBefore + award;
+    const streamAfter = streamBefore + award;
+    const levelUp = tibiaLevelForExp(totalAfter) > tibiaLevelForExp(totalBefore);
+    // Compare-and-swap all EXP state: two simultaneous messages cannot both
+    // award XP, and a concurrent watchtime commit cannot be overwritten.
+    const updated = await env.DB.prepare(`UPDATE accounts SET exp=?1,exp_stream=?2,exp_stream_key=?3,
+      last_level_up_utc=CASE WHEN ?4=1 THEN ?5 ELSE last_level_up_utc END,
+      last_exp_message_id=?6,last_write_utc=?5,last_exp_chat_awarded_at_utc=?5,last_exp_chat_stream_key=?3
+      WHERE login=?7 AND last_exp_chat_awarded_at_utc=?8 AND last_exp_chat_stream_key=?9
+        AND exp=?10 AND exp_stream=?11 AND exp_stream_key=?12 AND last_exp_message_id=?13
+        AND (?8='' OR julianday(?8) IS NULL OR
+          (julianday(?5)>=julianday(?8) AND
+           (?9<>?3 OR ROUND((julianday(?5)-julianday(?8))*86400000)>=60000)))
+        AND EXISTS(SELECT 1 FROM meta WHERE key='stream_live' AND value='1')
+        AND EXISTS(SELECT 1 FROM meta WHERE key='stream_started_at_utc' AND value=?3)`)
+      .bind(totalAfter,streamAfter,streamKey,levelUp ? 1 : 0,now,messageId,login,previousAward,previousStream,
+        totalBefore,storedStreamExp,streamKeyBefore,String(current.last_exp_message_id ?? '')).run();
+    if (Number(updated.meta.changes)>0) return;
+  }
+  console.warn('EXP chat award skipped after repeated concurrent state change');
 }
 
 /* Lifetime public counts: the Twitch EventSub message ID is the dedupe key.
@@ -4327,9 +4358,9 @@ export default {
         // Tiny D1 probe: unlike /api/status this does not scan application tables, but it
         // still detects quota exhaustion / D1 outages so Desktop can switch to local fallback.
         await env.DB.prepare("SELECT 1 AS ok").first();
-        return json({ ok:true, service:"YURA Cloud", version:"3.3.173", mode:"minimal", message:"READY" });
+        return json({ ok:true, service:"YURA Cloud", version:"3.3.174", mode:"minimal", message:"READY" });
       } catch (e:any) {
-        return json({ ok:false, service:"YURA Cloud", version:"3.3.173", mode:"minimal", message:`D1 unavailable: ${String(e?.message ?? e)}` }, 503);
+        return json({ ok:false, service:"YURA Cloud", version:"3.3.174", mode:"minimal", message:`D1 unavailable: ${String(e?.message ?? e)}` }, 503);
       }
     }
     if (url.pathname === "/api/status" && req.method === "GET") return json(await cloudStatus(env));
@@ -4408,7 +4439,7 @@ export default {
       }
       return new Response("ok",{status:202});
     }
-    return json({ service:"YURA Cloud", version:"3.3.173", endpoints:["/health","/api/status","/api/accounts","/api/points-reset","/api/leaderboard-revision","/api/leaderboard","/api/levels-revision","/api/levels","/api/discord-member-check","/api/command-settings","/api/discord-member-leave-settings","/api/oauth-sync","/api/community-watch-settings","/api/cloud-runtime-settings","/api/death-state","/api/dashboard","/eventsub"] });
+    return json({ service:"YURA Cloud", version:"3.3.174", endpoints:["/health","/api/status","/api/accounts","/api/points-reset","/api/leaderboard-revision","/api/leaderboard","/api/levels-revision","/api/levels","/api/discord-member-check","/api/command-settings","/api/discord-member-leave-settings","/api/oauth-sync","/api/community-watch-settings","/api/cloud-runtime-settings","/api/death-state","/api/dashboard","/eventsub"] });
     })();
     } finally { nativeCtx.waitUntil(Promise.allSettled(pending).then(()=>scope.finish())); }
   },

@@ -77,4 +77,54 @@ class Qualification(unittest.TestCase):
         window=db.execute('SELECT started_at_utc,ended_at_utc FROM accrual_streams').fetchone()
         self.assertEqual(window,('2026-12-11T12:00:00.000Z','2026-12-11T13:00:00.000Z'))
         self.assertEqual(db.execute('SELECT LOWER(login)'+totals,window).fetchall(),[('hei','Hei',2000,50,2050),('viewer','Viewer',0,100,100)])
+
+class ExpChatCooldown(unittest.TestCase):
+    def setUp(self):
+        self.db=sqlite3.connect(":memory:")
+        self.db.executescript("""
+        CREATE TABLE accounts(login TEXT PRIMARY KEY,exp INTEGER NOT NULL,exp_stream INTEGER NOT NULL,exp_stream_key TEXT NOT NULL,last_exp_message_id TEXT NOT NULL,last_level_up_utc TEXT NOT NULL DEFAULT '',last_write_utc TEXT NOT NULL DEFAULT '',points INTEGER NOT NULL DEFAULT 99);
+        CREATE TABLE stats_chat_messages(message_id TEXT PRIMARY KEY,sent_at_utc TEXT);
+        CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT);
+        CREATE TABLE vip_monthly_levels(month_key TEXT,login TEXT,base_exp INTEGER,end_exp INTEGER,created_at_utc TEXT);
+        INSERT INTO vip_monthly_levels VALUES('2026-12','existing',5000,NULL,'2026-12-01T00:00:00Z');
+        INSERT INTO meta VALUES('stream_live','1'),('stream_started_at_utc','stream-1');
+        INSERT INTO accounts VALUES('viewer',1000,0,'','','','',99),('other',0,0,'','','','',99),('existing',5000,200,'stream-1','old','','',99);
+        INSERT INTO stats_chat_messages VALUES('old','2026-12-29T12:00:00.000Z');
+        """)
+        self.db.executescript((ROOT/"migrations/0025_exp_chat_cooldown.sql").read_text())
+        source=(ROOT/"src/index.ts").read_text(encoding="utf-8").split("async function awardExpForChat",1)[1].split("/* Lifetime public counts",1)[0]
+        self.assertIn("nowMs - previousMs < 60000",source)
+        self.sql=source.split("env.DB.prepare(`UPDATE accounts SET exp=?1",1)[1].split("`)",1)[0]
+        self.sql="UPDATE accounts SET exp=?1"+self.sql
+    def state(self,login):
+        return self.db.execute("SELECT exp,exp_stream,exp_stream_key,last_exp_message_id,last_exp_chat_awarded_at_utc,last_exp_chat_stream_key FROM accounts WHERE login=?",(login,)).fetchone()
+    def award(self,login,now,message,stream="stream-1",prior=None):
+        exp,se,sk,msg,previous,previous_stream=prior or self.state(login)
+        amount=500+(1000 if previous_stream!=stream else 0)
+        return self.db.execute(self.sql,(exp+amount,(se if sk==stream else 0)+amount,stream,0,now,message,login,previous,previous_stream,exp,se,sk,msg)).rowcount
+    def test_rolling_cooldown_per_viewer_and_audit(self):
+        initial=self.state("viewer")
+        self.assertEqual(self.award("viewer","2026-12-29T12:00:00.000Z","a"),1)
+        self.assertEqual(self.award("viewer","2026-12-29T12:00:00.001Z","race",prior=initial),0)
+        self.assertEqual(self.award("viewer","2026-12-29T12:00:59.999Z","b"),0)
+        self.assertEqual(self.award("other","2026-12-29T12:00:01.000Z","other-a"),1)
+        self.assertEqual(self.award("viewer","2026-12-29T12:01:00.000Z","c"),1)
+        self.assertEqual(self.award("viewer","2026-12-29T12:01:59.999Z","d"),0)
+        self.assertEqual(self.state("viewer")[0],3000)
+        self.assertEqual(self.db.execute("SELECT delta_exp,first_message FROM exp_chat_awards WHERE login='viewer' ORDER BY awarded_at_utc").fetchall(),[(1500,1),(500,0)])
+        self.assertEqual(self.db.execute("SELECT points FROM accounts WHERE login='viewer'").fetchone()[0],99)
+    def test_upgrade_and_stream_transition(self):
+        self.assertEqual(self.state("existing")[0],5000)
+        self.assertEqual(self.db.execute("SELECT exp FROM exp_repair_snapshot_20261229_accounts WHERE login='existing'").fetchone()[0],5000)
+        self.assertEqual(self.db.execute("SELECT base_exp FROM exp_repair_snapshot_20261229_monthly WHERE login='existing'").fetchone()[0],5000)
+        self.assertEqual(self.award("existing","2026-12-29T12:00:30.000Z","too-soon"),0)
+        self.assertEqual(self.award("existing","2026-12-29T12:01:00.000Z","after"),1)
+        self.assertEqual(self.state("existing")[0],5500)
+        self.db.execute("UPDATE meta SET value='stream-2' WHERE key='stream_started_at_utc'")
+        self.assertEqual(self.award("existing","2026-12-29T12:01:01.000Z","new-stream","stream-2"),1)
+        self.assertEqual(self.state("existing")[0],7000)
+        self.assertEqual(self.db.execute("SELECT first_message FROM exp_chat_awards WHERE message_id='new-stream'").fetchone()[0],1)
+        self.db.execute("UPDATE meta SET value='0' WHERE key='stream_live'")
+        self.assertEqual(self.award("existing","2026-12-29T12:03:00.000Z","offline","stream-2"),0)
+
 if __name__=="__main__": unittest.main()
