@@ -1831,7 +1831,7 @@ function yuraLevelsSetNavActive(active) {
 }
 
 function yuraLevelsNormalizeBarStyle(value) {
-  return String(value || "").trim().toUpperCase() === "TIBIA" ? "TIBIA" : "MODERN";
+  return "MODERN";
 }
 
 function yuraLevelsApplyBarStyle(value) {
@@ -2176,7 +2176,7 @@ function yuraStreamMapDefaults() {
     yuraSummary:"Wlasna ekonomia streama Y.U.R.A.",
     yuraEarn:"Za obecnosc na streamie, aktywnosc i inne akcje Y.U.R.A.",
     yuraUse:"Raffle, gamble, ranking i inne systemy ekonomii Y.U.R.A.",
-    yuraRewards:"M.in. Monthly VIP i nagrody powiazane z ekonomia Y.U.R.A.",
+    yuraRewards:"M.in. GAINS VIP i nagrody powiazane z ekonomia Y.U.R.A.",
     levelTitle:"YURA EXP / Level",
     levelSummary:"Staly progres widza - EXP nie jest waluta.",
     levelEarn:"Za czat, pierwsza wiadomosc na streamie, suby i inne zrodla EXP.",

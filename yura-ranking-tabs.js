@@ -87,12 +87,11 @@
     rolesHint.hidden = selected!=='gains';
   }
   const activeVipLogin = data => {
-    const holder = data?.monthlyVip?.current || data?.records?.currentMonthlyVip || null;
+    const holder = data?.gainsVip?.current || null;
     const confirmed = holder && typeof holder==='object' &&
       ['granted','active'].includes(String(holder.status || '').toLowerCase());
     const login = confirmed ? String(holder.login || holder.name || holder.displayName || '').toLowerCase() : '';
-    // Channel owner confirms Gekon is the current VIP for October 2026.
-    return login || (currentWarsawMonth()==='2026-10' ? 'wielki_gekon_expiciel' : '');
+    return login;
   };
   const title = host.querySelector('.hero p');
   const listHeader = host.querySelector('.leaderboard-list-head span:last-child');
@@ -314,20 +313,18 @@
     if (!currentVipBox) return;
     currentVipBox.hidden = selected!=='gains';
     if (selected!=='gains') return;
-    // The current month's GAINS leader is a candidate for NEXT month, never the current VIP.
-    const winner = data?.monthlyVip?.current || data?.records?.currentMonthlyVip || null;
+    // Cloud owns the single record-holder VIP, independent of month boundaries.
+    const winner = data?.gainsVip?.current || null;
     // Display only an explicitly confirmed active winner, not a mere candidate.
     const confirmed = winner && typeof winner==='object' &&
       ['granted','active'].includes(String(winner.status || '').toLowerCase());
     const login = confirmed ? (winner.name || winner.displayName || winner.login || '') : '';
     if (login) {
       if (currentVipName) currentVipName.textContent = login;
-      if (currentVipNote) currentVipNote.textContent = 'Zwycięzca GAINS z poprzedniego miesiąca.';
+      if (currentVipNote) currentVipNote.textContent = 'Rekord: ' + Number(winner.recordExp || 0).toLocaleString('pl-PL') + ' EXP • ' + String(winner.recordMonth || '—') + '. VIP pozostaje do pobicia rekordu.';
     } else {
       if (currentVipName) currentVipName.textContent = 'Brak potwierdzonego zwycięzcy';
-      if (currentVipNote) currentVipNote.textContent = currentWarsawMonth()==='2026-10'
-        ? 'Pierwszy zapis GAINS rozpoczął się 25.10.2026. Zwycięzca października będzie dotyczył listopada.'
-        : 'Brak zweryfikowanego zwycięzcy poprzedniego miesiąca w publicznych danych Cloud.';
+      if (currentVipNote) currentVipNote.textContent = 'Brak potwierdzonego rekordzisty VIP w danych Cloud.';
     }
   }
   function renderMilestone() {
@@ -363,12 +360,11 @@
     if (title) title.textContent = selected === 'gains'
       ? (gainsSnapshotActive
         ? 'Potwierdzony ranking EXP z 26.10.2026. To zapisany odczyt, nie wynik na żywo.'
-        : 'Miesięczny przyrost EXP — największy zdobyty EXP wygrywa, nie najwyższy poziom.')
+        : 'Miesięczny przyrost EXP — rekord GAINS daje VIP do czasu jego pobicia.')
       : selected === 'level' ? 'Łączny poziom EXP od początku aktywności na kanale.'
       : 'Aktualne saldo YURA Points (może rosnąć i maleć przez gamble).';
     if (listHeader) listHeader.textContent = selected === 'gains' ? 'Zdobyty EXP' : selected === 'level' ? 'Poziom' : 'Punkty';
-    if (note) note.textContent = 'Miesięczny VIP: wygrywa największy przyrost EXP (GAINS) od początku miesiąca, a nie najwyższy LEVEL ani saldo POINTS. ' +
-      'Nagroda obowiązuje przez kolejny miesiąc i może zostać przedłużona po ponownym zwycięstwie. Stali VIP-i i moderatorzy nie są brani pod uwagę.';
+    if (note) note.textContent = 'GAINS VIP: największy przyrost EXP w jednym miesiącu w zapisanej historii. VIP nie wygasa na koniec miesiąca — przechodzi na nowego rekordzistę po pobiciu wyniku. Stali VIP-i i moderatorzy nie konkurują o ten slot.';
     // The two VIP programs belong to different ranking tabs.
     if (vipRule) vipRule.hidden = selected !== 'gains';
     if (oddsPanel) oddsPanel.hidden = selected !== 'points';

@@ -139,7 +139,7 @@ async function cloudStatus(env: Env) {
     if (parsed && typeof parsed === "object") pendingPresence = parsed as PendingPresenceState;
   } catch {}
   return {
-    ok: true, service: "YURA Cloud", version: "3.3.174", regular_commands_ready: true,
+    ok: true, service: "YURA Cloud", version: "3.3.175", regular_commands_ready: true,
     stream_live: live, stream_started_at_utc: meta.get("stream_started_at_utc") || null,
     last_presence_sample_utc: pendingPresence?.last_sample_utc || meta.get("last_presence_sample_utc") || null,
     present_count: Math.max(0, Number(pendingPresence?.present_count ?? meta.get("presence_count") ?? 0) || 0),
@@ -3349,6 +3349,7 @@ async function readSharedSnapshot(env:Env,key:string,load:()=>Promise<Response>)
     const metaKey="read_snapshot_v1_"+key,leaseKey=metaKey+"_lease";
     let prior:Snapshot|null=null;
     try{const raw=await getMetaValue(env,metaKey);if(raw)prior=JSON.parse(raw);}catch{}
+    if(key==="ranking" && prior && JSON.parse(prior.body)?.schemaVersion!==5) prior=null;
     const response=(x:Snapshot)=>new Response(x.body,{headers:{"content-type":"application/json; charset=utf-8","access-control-allow-origin":"*","cache-control":"no-store"}});
     const live=(await getMetaValue(env,"stream_live"))==="1";
     const ttl=(live?5:60)*60000;
@@ -3365,7 +3366,7 @@ async function readSharedSnapshot(env:Env,key:string,load:()=>Promise<Response>)
       const raw=await getMetaValue(env,metaKey);
       if(raw){
         const latest:Snapshot=JSON.parse(raw);
-        if(latest.month===month&&latest.live===live&&now-latest.at<ttl)return response(latest);
+        if(latest.month===month&&latest.live===live&&now-latest.at<ttl&&(key!=="ranking"||JSON.parse(latest.body)?.schemaVersion===5))return response(latest);
       }
       const result=await load();
       if(!result.ok)return result;
@@ -3518,24 +3519,6 @@ async function ensureMonthlyLevelProgress(env:Env):Promise<void> {
   }
   await env.DB.prepare(`INSERT OR IGNORE INTO vip_monthly_levels(month_key,login,base_exp,created_at_utc)
     SELECT ?1,a.login,MAX(0,a.exp),?2 FROM accounts a JOIN viewer_chat_qualification q ON q.login=a.login AND q.messages>=5`).bind(month,nowIso()).run();
-  if (old && old!==month) {
-    // The prior month's EXP leader becomes a *candidate* for the current month's
-    // VIP; the public status is only updated after a successful Twitch grant.
-    const winner=await env.DB.prepare(`SELECT m.login,a.twitch_user_id,a.display_name,
-      MAX(0,COALESCE(m.end_exp,a.exp)-m.base_exp) AS gained_exp
-      FROM vip_monthly_levels m JOIN viewer_chat_qualification q ON q.login=m.login AND q.messages>=5 JOIN accounts a ON a.login=m.login
-      LEFT JOIN vip_permanent_awards permanent ON permanent.login=m.login
-      LEFT JOIN monthly_vip_exclusions ex ON ex.login=m.login
-      WHERE m.month_key=?1 AND permanent.login IS NULL AND ex.login IS NULL
-        AND m.base_exp IS NOT NULL AND a.twitch_user_id<>''
-      ORDER BY gained_exp DESC,m.login ASC LIMIT 1`).bind(old).first<any>();
-    if(winner && Number(winner.gained_exp)>0) {
-      await env.DB.prepare(`INSERT OR IGNORE INTO vip_monthly_awards
-        (won_month,active_month,login,twitch_user_id,display_name,gained_exp,status,created_at_utc)
-        VALUES(?1,?2,?3,?4,?5,?6,'pending',?7)`)
-        .bind(old,month,winner.login,winner.twitch_user_id,winner.display_name,winner.gained_exp,nowIso()).run();
-    }
-  }
   if (old!==month) await setMeta(env,'levels_active_month_key',month);
 }
 async function maybeGrantPermanentVip(env:Env,event:TwitchChatEvent,stake:number,won:boolean):Promise<void> {
@@ -3572,21 +3555,128 @@ async function tryGrantPendingPermanentVip(env:Env,login:string):Promise<void> {
     // The claim stays durable and can be retried after OAuth permissions are restored.
   }
 }
-async function attemptGrantMonthlyVip(env:Env):Promise<void> {
-  const month=monthKeyWarsaw();
-  const row=await env.DB.prepare(`SELECT won_month,login,twitch_user_id FROM vip_monthly_awards
-    WHERE active_month=?1 AND status='pending' LIMIT 1`).bind(month).first<any>();
-  if(!row) return;
+// The single managed GAINS VIP slot survives month boundaries. Only this
+// explicitly owned slot may be revoked; existing manual/permanent VIPs never are.
+type GainsVipState = {login:string;twitch_user_id:string;display_name:string;record_month:string;record_exp:number;owned:number;cleanup_login:string;cleanup_uid:string;updated_at_utc:string};
+async function readGainsVip(env:Env) {
+  return env.DB.prepare("SELECT * FROM gains_record_vip WHERE id=1").first<GainsVipState>();
+}
+function hasRole(set:Set<string>,login:string,uid:string) {
+  return set.has('login:'+norm(login)) || set.has('id:'+uid);
+}
+async function gainsVipCandidates(env:Env,month:string) {
+  // Select each viewer's best documented monthly delta. No synthetic baseline.
+  const result=await env.DB.prepare(`WITH scores AS (
+    SELECT m.login,a.twitch_user_id,COALESCE(NULLIF(a.display_name,''),m.login) display_name,
+      m.month_key,MAX(0,COALESCE(m.end_exp,a.exp)-m.base_exp) gain_exp,
+      ROW_NUMBER() OVER (PARTITION BY m.login ORDER BY MAX(0,COALESCE(m.end_exp,a.exp)-m.base_exp) DESC,m.month_key ASC) rn
+    FROM vip_monthly_levels m JOIN accounts a ON a.login=m.login
+    JOIN viewer_chat_qualification q ON q.login=m.login AND q.messages>=5
+    LEFT JOIN vip_permanent_awards p ON p.login=m.login OR p.twitch_user_id=a.twitch_user_id
+    LEFT JOIN monthly_vip_exclusions x ON x.login=m.login
+    WHERE (m.end_exp IS NOT NULL OR m.month_key=?1)
+      AND a.twitch_user_id<>'' AND a.twitch_user_id NOT IN (?2,?3)
+      AND p.login IS NULL AND x.login IS NULL
+  ) SELECT login,twitch_user_id,display_name,month_key,gain_exp FROM scores WHERE rn=1 AND gain_exp>0
+    ORDER BY gain_exp DESC,month_key ASC,login ASC`)
+    .bind(month,String(env.TWITCH_BROADCASTER_ID||''),String(env.TWITCH_BOT_USER_ID||'')).all<any>();
+  return (result.results||[]).filter(r=>!knownBotLogin(r.login));
+}
+async function cleanupGainsVip(env:Env,state:GainsVipState,roles:Awaited<ReturnType<typeof loadChannelRoles>>) {
+  if(!state.cleanup_uid || state.cleanup_uid===state.twitch_user_id) return;
+  const permanent=await env.DB.prepare('SELECT 1 FROM vip_permanent_awards WHERE login=?1 OR twitch_user_id=?2').bind(state.cleanup_login,state.cleanup_uid).first();
+  const isVip=hasRole(roles.vips,state.cleanup_login,state.cleanup_uid);
+  if(!permanent && isVip && !hasRole(roles.moderators,state.cleanup_login,state.cleanup_uid)) {
+    const url=`https://api.twitch.tv/helix/channels/vips?broadcaster_id=${encodeURIComponent(env.TWITCH_BROADCASTER_ID)}&user_id=${encodeURIComponent(state.cleanup_uid)}`;
+    const res=await twitchApi(env,url,{method:'DELETE'},'broadcaster');
+    if(res.status!==204) throw new Error('GAINS VIP cleanup HTTP '+res.status);
+    cachedChannelRoleSets=null;
+  }
+  await env.DB.prepare("UPDATE gains_record_vip SET cleanup_login='',cleanup_uid='' WHERE id=1 AND cleanup_uid=?1").bind(state.cleanup_uid).run();
+}
+async function syncGainsRecordVip(env:Env):Promise<void> {
+  const now=Date.now();
+  const lease=await env.DB.prepare(`INSERT INTO meta(key,value) VALUES('gains_record_vip_lease',?1)
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE CAST(meta.value AS INTEGER)<=?2`)
+    .bind(String(now+120000),now).run();
+  if(!lease.meta.changes)return;
   try {
-    const url=`https://api.twitch.tv/helix/channels/vips?broadcaster_id=${encodeURIComponent(env.TWITCH_BROADCASTER_ID)}`+
-      `&user_id=${encodeURIComponent(String(row.twitch_user_id))}`;
+    let state=await readGainsVip(env);
+    cachedChannelRoleSets=null;
+    const roles=await loadChannelRoles(env);
+    if(roles.vipStatus!=='fresh'||roles.modStatus!=='fresh')return;
+    // A previous worker may have died after Twitch accepted the grant but
+    // before D1 confirmed it. Never take ownership of an ambiguous VIP.
+    const orphan=await env.DB.prepare("SELECT id,login,twitch_user_id FROM gains_record_vip_transfers WHERE status='pending' ORDER BY id DESC LIMIT 1").first<any>();
+    if(orphan) {
+      if(hasRole(roles.vips,orphan.login,orphan.twitch_user_id)) {
+        await env.DB.prepare("UPDATE gains_record_vip_transfers SET status='unconfirmed' WHERE id=?1").bind(orphan.id).run();
+        console.warn("GAINS VIP transfer requires owner review",orphan.login);
+      } else {
+        await env.DB.prepare("UPDATE gains_record_vip_transfers SET status='failed' WHERE id=?1").bind(orphan.id).run();
+      }
+    }
+    if(state?.cleanup_uid) {
+      await cleanupGainsVip(env,state,roles);
+      state=await readGainsVip(env);
+      // Do not start a second transfer on a stale role list.
+      return;
+    }
+    const candidates=await gainsVipCandidates(env,monthKeyWarsaw());
+    const holder=candidates.find(r=>r.login===state?.login);
+    // Keep a durable high-water mark including the active month, never reset it.
+    if(state && holder && Number(holder.gain_exp)>state.record_exp) {
+      await env.DB.prepare("UPDATE gains_record_vip SET record_exp=?1,record_month=?2,updated_at_utc=?3 WHERE id=1 AND login=?4")
+        .bind(holder.gain_exp,holder.month_key,nowIso(),state.login).run();
+      state={...state,record_exp:Number(holder.gain_exp),record_month:String(holder.month_key)};
+      await env.DB.prepare("DELETE FROM meta WHERE key='read_snapshot_v1_ranking'").run();
+    }
+    const candidate=candidates.find(r=>r.login!==state?.login &&
+      Number(r.gain_exp)>(state?.record_exp??0) &&
+      !hasRole(roles.moderators,r.login,r.twitch_user_id) && !hasRole(roles.vips,r.login,r.twitch_user_id));
+    if(!candidate)return;
+    const url=`https://api.twitch.tv/helix/channels/vips?broadcaster_id=${encodeURIComponent(env.TWITCH_BROADCASTER_ID)}&user_id=${encodeURIComponent(candidate.twitch_user_id)}`;
+    // Grant first: lack of a free Twitch slot or permissions leaves the old
+    // VIP intact. A 422 is never considered a successful grant.
+    const attempt=await env.DB.prepare(`INSERT INTO gains_record_vip_transfers(login,twitch_user_id,record_month,record_exp,created_at_utc,status)
+      VALUES(?1,?2,?3,?4,?5,'pending') RETURNING id`).bind(candidate.login,candidate.twitch_user_id,candidate.month_key,candidate.gain_exp,nowIso()).first<{id:number}>();
+    if(!attempt)throw new Error('GAINS VIP transfer audit unavailable');
     const res=await twitchApi(env,url,{method:'POST'},'broadcaster');
-    // 422 can mean the viewer is already VIP, but can't prove this is *our* award:
-    // only 204 activates the record automatically.
-    if(res.status!==204) throw new Error('monthly VIP HTTP '+res.status);
-    await env.DB.prepare(`UPDATE vip_monthly_awards SET status='granted',granted_at_utc=?1
-      WHERE won_month=?2 AND status='pending'`).bind(nowIso(),row.won_month).run();
-  } catch(err:any){ console.warn('Monthly VIP grant pending',String(err?.message||err)); }
+    if(res.status!==204) {
+      await env.DB.prepare("UPDATE gains_record_vip_transfers SET status='failed' WHERE id=?1").bind(attempt.id).run();
+      throw new Error('GAINS VIP grant HTTP '+res.status);
+    }
+    await env.DB.batch([env.DB.prepare(`INSERT INTO gains_record_vip(id,login,twitch_user_id,display_name,record_month,record_exp,owned,cleanup_login,cleanup_uid,updated_at_utc)
+      VALUES(1,?1,?2,?3,?4,?5,1,?6,?7,?8)
+      ON CONFLICT(id) DO UPDATE SET login=excluded.login,twitch_user_id=excluded.twitch_user_id,display_name=excluded.display_name,
+      record_month=excluded.record_month,record_exp=excluded.record_exp,owned=1,cleanup_login=excluded.cleanup_login,
+      cleanup_uid=excluded.cleanup_uid,updated_at_utc=excluded.updated_at_utc`)
+      .bind(candidate.login,candidate.twitch_user_id,candidate.display_name,candidate.month_key,candidate.gain_exp,
+        state?.owned?state.login:'',state?.owned?state.twitch_user_id:'',nowIso()),
+      env.DB.prepare("UPDATE gains_record_vip_transfers SET status='granted' WHERE id=?1").bind(attempt.id)]);
+    cachedChannelRoleSets=null;
+    await env.DB.prepare("DELETE FROM meta WHERE key='read_snapshot_v1_ranking'").run();
+    const updated=await readGainsVip(env);
+    if(updated?.cleanup_uid) {
+      const fresh=await loadChannelRoles(env);
+      if(fresh.vipStatus==='fresh'&&fresh.modStatus==='fresh')await cleanupGainsVip(env,updated,fresh);
+    }
+  } catch(err:any) { console.warn('GAINS VIP sync pending',String(err?.message||err)); }
+  finally {await env.DB.prepare("DELETE FROM meta WHERE key='gains_record_vip_lease' AND value=?1").bind(String(now+120000)).run();}
+}
+async function apiPointHistoryStats(req:Request,env:Env) {
+  if(!await requireBroadcasterToken(req,env))return json({ok:false,error:'unauthorized'},401);
+  // Spending and gamble losses are separate. Admin adjustments, refunds and
+  // point accrual never count as a purchase. Jackpot entries are not purchases.
+  const rows=await env.DB.prepare(`SELECT login,
+    SUM(CASE WHEN delta<0 AND source IN ('pokemon','pokemon-slot','pokemon-trade','reward','redemption','redeem','purchase') THEN -delta ELSE 0 END) spent,
+    SUM(CASE WHEN reason GLOB 'gamble*' AND delta>0 THEN 1 ELSE 0 END) wins,
+    SUM(CASE WHEN reason GLOB 'gamble*' AND delta<0 THEN 1 ELSE 0 END) losses,
+    SUM(CASE WHEN reason GLOB 'gamble*' AND delta<0 THEN -delta ELSE 0 END) gamble_lost
+    FROM transactions
+    WHERE source IN ('pokemon','pokemon-slot','pokemon-trade','reward','redemption','redeem','purchase') OR reason GLOB 'gamble*'
+    GROUP BY login`).all<any>();
+  return json({ok:true,rows:rows.results||[]});
 }
 /* Public stats are opt-in via participation threshold, not authentication.
    Count-only data: no messages text, OAuth or private follower IDs. */
@@ -3877,14 +3967,11 @@ async function apiPublicAvatarBatch(req:Request,env:Env):Promise<Response> {
 
 async function apiYuraRanking(env:Env):Promise<Response> {
   await ensureMonthlyLevelProgress(env);
-  await attemptGrantMonthlyVip(env);
   const month=monthKeyWarsaw();
   const roles=await loadChannelRoles(env);
-  const activeVip=await env.DB.prepare(`SELECT login,display_name,won_month,active_month,status
-    FROM vip_monthly_awards WHERE active_month=?1 AND status='granted' LIMIT 1`)
-    .bind(month).first<any>();
-  const monthlyVipLogin=norm(String(activeVip?.login||'')) ||
-    (month==='2026-10'?'wielki_gekon_expiciel':'');
+  const activeVip=await readGainsVip(env);
+  const monthlyVipLogin=norm(String(activeVip?.login||''));
+  const vipRecordStatus=activeVip && roles.vipStatus==='fresh' ? (hasRole(roles.vips,activeVip.login,activeVip.twitch_user_id)?'granted':'missing') : 'unverified';
   const rows=await env.DB.prepare(`SELECT a.login,a.display_name,a.twitch_user_id,a.points,a.exp,
        m.base_exp, v.status permanent_vip,p.avatar_mode,p.pokemon_id,
        EXISTS(SELECT 1 FROM monthly_vip_exclusions ex WHERE ex.login=a.login) excluded
@@ -3951,12 +4038,12 @@ async function apiYuraRanking(env:Env):Promise<Response> {
     } : null,
     permanentVipWinners:Math.max(0,Number(vipWinners?.total)||0)
   };
-  return json({schemaVersion:4,month,updatedAt:nowIso(),source:'YURA Cloud',records,
+  return json({schemaVersion:5,month,updatedAt:nowIso(),source:'YURA Cloud',records,
     twitchRoles:{status:roles.vipStatus==='fresh'&&roles.modStatus==='fresh'?'fresh':'partial',
       vips:{status:roles.vipStatus,syncedAt:roles.vipStatus==='fresh'?roles.syncedAt:null},
       moderators:{status:roles.modStatus,syncedAt:roles.modStatus==='fresh'?roles.syncedAt:null}},
-    monthlyVip:{current:activeVip ? {login:activeVip.login,name:activeVip.display_name,
-      wonMonth:activeVip.won_month,activeMonth:activeVip.active_month,status:'granted'}:null},
+    gainsVip:{current:activeVip ? {login:activeVip.login,name:activeVip.display_name,recordMonth:activeVip.record_month,recordExp:activeVip.record_exp,status:vipRecordStatus}:null},
+    monthlyVip:{current:activeVip ? {login:activeVip.login,name:activeVip.display_name,wonMonth:activeVip.record_month,activeMonth:month,recordExp:activeVip.record_exp,status:vipRecordStatus}:null},
     gains:[...entries].sort((a,b)=>b.monthlyExp-a.monthlyExp||b.gains-a.gains||b.exp-a.exp||a.name.localeCompare(b.name)),
     level:[...entries].sort((a,b)=>b.level-a.level||b.exp-a.exp||a.name.localeCompare(b.name)),
     points:[...entries].sort((a,b)=>b.points-a.points||a.name.localeCompare(b.name)),
@@ -4358,9 +4445,9 @@ export default {
         // Tiny D1 probe: unlike /api/status this does not scan application tables, but it
         // still detects quota exhaustion / D1 outages so Desktop can switch to local fallback.
         await env.DB.prepare("SELECT 1 AS ok").first();
-        return json({ ok:true, service:"YURA Cloud", version:"3.3.174", mode:"minimal", message:"READY" });
+        return json({ ok:true, service:"YURA Cloud", version:"3.3.175", mode:"minimal", message:"READY" });
       } catch (e:any) {
-        return json({ ok:false, service:"YURA Cloud", version:"3.3.174", mode:"minimal", message:`D1 unavailable: ${String(e?.message ?? e)}` }, 503);
+        return json({ ok:false, service:"YURA Cloud", version:"3.3.175", mode:"minimal", message:`D1 unavailable: ${String(e?.message ?? e)}` }, 503);
       }
     }
     if (url.pathname === "/api/status" && req.method === "GET") return json(await cloudStatus(env));
@@ -4374,6 +4461,7 @@ export default {
     if (url.pathname === "/api/points-reset" && req.method === "POST") return handlePointsReset(req,env);
     if (url.pathname === "/api/leaderboard-revision" && req.method === "GET") return readSharedSnapshot(env,"leaderboard_revision",()=>apiLeaderboardRevision(env));
     if (url.pathname === "/api/leaderboard" && req.method === "GET") return readSharedSnapshot(env,"leaderboard",()=>apiLeaderboard(env));
+    if (url.pathname === "/api/points-stats" && req.method === "GET") return apiPointHistoryStats(req,env);
     if (url.pathname === "/api/ranking" && req.method === "GET") return readSharedSnapshot(env,"ranking",()=>apiYuraRanking(env));
     if (url.pathname === "/api/raffle/public" && req.method === "GET") return apiRaffleOverlayState(env);
     if (url.pathname === "/api/pokemon/collection" && req.method === "GET") return apiPokemonCollection(env);
@@ -4439,7 +4527,7 @@ export default {
       }
       return new Response("ok",{status:202});
     }
-    return json({ service:"YURA Cloud", version:"3.3.174", endpoints:["/health","/api/status","/api/accounts","/api/points-reset","/api/leaderboard-revision","/api/leaderboard","/api/levels-revision","/api/levels","/api/discord-member-check","/api/command-settings","/api/discord-member-leave-settings","/api/oauth-sync","/api/community-watch-settings","/api/cloud-runtime-settings","/api/death-state","/api/dashboard","/eventsub"] });
+    return json({ service:"YURA Cloud", version:"3.3.175", endpoints:["/health","/api/status","/api/accounts","/api/points-reset","/api/leaderboard-revision","/api/leaderboard","/api/levels-revision","/api/levels","/api/discord-member-check","/api/command-settings","/api/discord-member-leave-settings","/api/oauth-sync","/api/community-watch-settings","/api/cloud-runtime-settings","/api/death-state","/api/dashboard","/eventsub"] });
     })();
     } finally { nativeCtx.waitUntil(Promise.allSettled(pending).then(()=>scope.finish())); }
   },
@@ -4492,10 +4580,10 @@ export default {
         try{await finishYuraRaffleIfDue(env);}catch(e){console.warn("Raffle finish",safeRuntimeError(e));}
       });
       await measureUsage(env,"JACKPOT RECOVERY",0,env=>recoverJackpots(env));
-      if (scheduledAt.getUTCMinutes() === 0) await measureUsage(env,"MONTHLY VIP & EXP",0,async env=>{
+      if (scheduledAt.getUTCMinutes() === 0) await measureUsage(env,"GAINS RECORD VIP & EXP",0,async env=>{
         // EXP writers independently initialize the monthly baseline before awarding XP.
         await ensureMonthlyLevelProgress(env);
-        await attemptGrantMonthlyVip(env);
+        await syncGainsRecordVip(env);
         const pending=await env.DB.prepare(`SELECT login FROM vip_permanent_awards WHERE status='pending' ORDER BY created_at_utc LIMIT 5`).all<{login:string}>();
         for (const row of pending.results||[]) await tryGrantPendingPermanentVip(env,row.login);
       });
