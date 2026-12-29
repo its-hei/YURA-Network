@@ -127,4 +127,43 @@ class ExpChatCooldown(unittest.TestCase):
         self.db.execute("UPDATE meta SET value='0' WHERE key='stream_live'")
         self.assertEqual(self.award("existing","2026-12-29T12:03:00.000Z","offline","stream-2"),0)
 
+
+class DecemberExpRepair(unittest.TestCase):
+    def test_conservative_repair_preserves_outside_history_points_and_later_exp(self):
+        db=sqlite3.connect(":memory:")
+        db.executescript("""
+        CREATE TABLE accrual_streams(started_at_utc TEXT,ended_at_utc TEXT);
+        INSERT INTO accrual_streams VALUES('2026-12-25T18:00:00.000Z','2026-12-25T19:00:00.000Z');
+        CREATE TABLE stats_chat_messages(login TEXT,sent_at_utc TEXT,message_id TEXT);
+        INSERT INTO stats_chat_messages VALUES
+          ('exact','2026-12-25T18:00:00.000Z','a'),('exact','2026-12-25T18:00:59.999Z','b'),('exact','2026-12-25T18:01:00.000Z','c'),
+          ('unknown','2026-12-25T18:00:00.000Z','d'),('unknown','2026-12-25T18:00:10.000Z','e'),('unknown','2026-12-20T19:05:00.000Z','outside'),
+          ('guard','2026-12-25T18:00:00.000Z','f');
+        CREATE TABLE accounts(login TEXT,exp INTEGER,last_write_utc TEXT,points INTEGER);
+        INSERT INTO accounts VALUES('exact',3300,'',99),('unknown',3500,'',100),('guard',0,'',101);
+        CREATE TABLE viewer_chat_qualification(login TEXT,messages INTEGER,qualified_at TEXT);
+        INSERT INTO viewer_chat_qualification VALUES('exact',5,''),('unknown',5,''),('guard',5,'');
+        CREATE TABLE exp_chat_awards(message_id TEXT);
+        CREATE TABLE exp_repair_snapshot_20261229_accounts(login TEXT,exp INTEGER,captured_at_utc TEXT);
+        INSERT INTO exp_repair_snapshot_20261229_accounts VALUES
+          ('exact',3000,'2026-12-29T00:00:00.000Z'),('unknown',3500,'2026-12-29T00:00:00.000Z'),('guard',1500,'2026-12-29T00:00:00.000Z');
+        CREATE TABLE exp_repair_snapshot_20261229_monthly(login TEXT,month_key TEXT,base_exp INTEGER);
+        INSERT INTO exp_repair_snapshot_20261229_monthly VALUES('exact','2026-12',500),('unknown','2026-12',1000),('guard','2026-12',0);
+        CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT);
+        INSERT INTO meta VALUES('exp_settings_json','{"per_message":500,"first_message_bonus":1000,"watchtime_per_10m":0,"sub_t1":1000}'),
+          ('read_snapshot_v1_accounts','old-cache'),('unrelated','stay');
+        """)
+        sql=(ROOT/"migrations/0026_december_exp_repair.sql").read_text().replace("strftime('%Y-%m','now','+1 hour')<>'2026-12'","'2026-12'<>'2026-12'")
+        db.executescript(sql)
+        self.assertEqual(db.execute("SELECT login,exp,points FROM accounts ORDER BY login").fetchall(),
+                         [('exact',1500,99),('guard',0,101),('unknown',3000,100)])
+        self.assertEqual(db.execute("SELECT login,applied_deduction FROM exp_repair_adjustments_20261229 ORDER BY login").fetchall(),
+                         [('exact',1800),('guard',0),('unknown',500)])
+        self.assertEqual(db.execute("SELECT json_extract(value,'$.per_message'),json_extract(value,'$.first_message_bonus'),json_extract(value,'$.sub_t1') FROM meta WHERE key='exp_settings_json'").fetchone(),(200,300,1000))
+        self.assertEqual(db.execute("SELECT value FROM meta WHERE key='unrelated'").fetchone(),('stay',))
+        self.assertIsNone(db.execute("SELECT value FROM meta WHERE key='read_snapshot_v1_accounts'").fetchone())
+        before=db.execute("SELECT login,exp,points FROM accounts ORDER BY login").fetchall()
+        db.executescript(sql)
+        self.assertEqual(db.execute("SELECT login,exp,points FROM accounts ORDER BY login").fetchall(),before)
+
 if __name__=="__main__": unittest.main()
