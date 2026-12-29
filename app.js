@@ -1111,6 +1111,20 @@ async function yuraScheduleLoadConfig() {
   yuraScheduleApplyVisibility();
   if (yuraScheduleConfig.publicScheduleVisible !== false)
     renderYuraLiveSchedule();
+  yuraApplyPageTexts();
+}
+
+function yuraApplyPageTexts() {
+  const texts = yuraScheduleConfig.pageTexts || {};
+  for (const key of ["about", "schedule", "commands", "leaderboard", "pokemon", "statistics"]) {
+    const host = document.getElementById(key + "View");
+    if (!host) continue;
+    for (const [field, selector] of [["title", ".hero h1"], ["subtitle", ".hero p"]]) {
+      const node = host.querySelector(selector);
+      const value = texts[key + "." + field];
+      if (node && typeof value === "string" && node.textContent !== value) node.textContent = value;
+    }
+  }
 }
 
 function yuraScheduleWarsawNowParts() {
@@ -1535,8 +1549,13 @@ function yuraScheduleApplyModernArts(host) {
   host.querySelectorAll("[data-schedule-art]").forEach(artHost => {
     const art = artHost.getAttribute("data-schedule-art") || "";
     if (!art) return;
-    const safe = art.replaceAll('"', '\\"');
-    artHost.style.backgroundImage = `url("${safe}")`;
+    try {
+      const url = new URL(art);
+      if (!["https:", "http:"].includes(url.protocol)) return;
+      artHost.style.backgroundImage = `linear-gradient(180deg,rgba(9,15,20,.36),rgba(9,15,20,.88)), url(${JSON.stringify(url.href)})`;
+      artHost.style.backgroundSize = "cover";
+      artHost.style.backgroundPosition = "center";
+    } catch { /* Invalid category art: keep neutral background. */ }
   });
 }
 
@@ -1570,7 +1589,7 @@ function yuraScheduleModernCardHtml(day, now) {
   const start = yuraScheduleEscape(yuraScheduleFormatMinutes(day.start));
   const end = yuraScheduleEscape(yuraScheduleFormatMinutes(day.end));
   const time = `<span class="schedule-calendar-time ${liveNow ? "schedule-live-now" : ""}"><strong>${start}<span class="schedule-calendar-time-sep">–</span>${end}</strong></span>`;
-  return `<article class="${classes.join(" ")}" style="--cat:${yuraScheduleCategoryColor(day.category)}">${heading}<div class="schedule-calendar-card-bottom">${time}<strong class="schedule-calendar-category">${yuraScheduleEscape(day.category)}</strong>${flags}</div></article>`;
+  return `<article class="${classes.join(" ")}" data-schedule-art="${yuraScheduleEscape(day.artUrl || "")}" style="--cat:${yuraScheduleCategoryColor(day.category)}">${heading}<div class="schedule-calendar-card-bottom">${time}<strong class="schedule-calendar-category">${yuraScheduleEscape(day.category)}</strong>${flags}</div></article>`;
 }
 
 function yuraScheduleModernWeekHtml(weekDays, now, weekIndex) {
@@ -1599,6 +1618,7 @@ function renderYuraLiveScheduleModern() {
       <div class="schedule-calendar-head"><div><span>PLAN TRANSMISJI</span><strong>${yuraScheduleFormatLongDate(days[0].dayUtc)} — ${yuraScheduleFormatLongDate(days[days.length - 1].dayUtc)}</strong></div><span class="schedule-calendar-hint">25 DNI</span></div>
       <div class="schedule-calendar-weeks">${weeks.map((weekDays, index) => yuraScheduleModernWeekHtml(weekDays, now, index)).join("")}</div>
     </section>`;
+  yuraScheduleApplyModernArts(host);
   host.querySelectorAll(".schedule-calendar-week").forEach((block, index) => {
     block.dataset.block = String(index);
     if (hadBlocks) block.open = expanded.has(String(index));
