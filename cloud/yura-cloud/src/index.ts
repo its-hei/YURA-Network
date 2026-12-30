@@ -5,6 +5,7 @@ import { syncDiscordAutoRoles,getDiscordAutoRoles,saveDiscordAutoRoles } from ".
 import { ffxivNewsAdmin, scheduleFfxivNews } from "./ffxiv-news";
 
 import { usageScope,measureUsage,usageRoute } from "./usage-telemetry";
+import { renderZakole } from "./zakole";
 
 interface Env {
   DB: D1Database;
@@ -59,7 +60,7 @@ type Account = {
   last_write_utc: string;
 };
 
-const CLOUD_VERSION = "3.3.180";
+const CLOUD_VERSION = "3.3.181";
 const PRESENCE_INTERVAL_MINUTES = 10;
 const PRESENCE_SAMPLE_MAX_GAP_SECONDS = 180;
 
@@ -93,7 +94,8 @@ const num = (v: string | undefined, fallback: number) => {
 const norm = (v: string) => v.trim().replace(/^@/, "").toLowerCase();
 
 async function setMeta(env: Env, key: string, value: string) {
-  await env.DB.prepare("INSERT INTO meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+  // No write amplification for unchanged state during periodic synchronization.
+  await env.DB.prepare("INSERT INTO meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE meta.value<>excluded.value")
     .bind(key, value).run();
 }
 
@@ -625,12 +627,17 @@ function normalizeAliases(value: unknown, fallback: string): string {
   return [...new Set(out)].join(",") || fallback;
 }
 
-async function loadCommandSettings(env: Env): Promise<CommandSettings> {
+// Parse the indexed config once per chat command. Reuse it for policy,
+// analytics, custom messages and the master flag without isolate-stale caching.
+async function readCommandConfig(env:Env):Promise<any>{
+  const row=await env.DB.prepare("SELECT value FROM meta WHERE key='command_settings_json' LIMIT 1").first<{value:string}>();
+  try{return row?.value?JSON.parse(row.value):null;}catch{return null;}
+}
+async function loadCommandSettings(env: Env, raw?:any): Promise<CommandSettings> {
   const defaults = defaultCommandSettings(env);
-  const row = await env.DB.prepare("SELECT value FROM meta WHERE key='command_settings_json' LIMIT 1").first<{value:string}>();
-  if (!row?.value) return defaults;
+  if(raw===undefined)raw=await readCommandConfig(env);
+  if (!raw) return defaults;
   try {
-    const raw:any = JSON.parse(row.value);
     for (const key of Object.keys(defaults)) {
       const src = raw?.[key];
       if (!src || typeof src !== "object") continue;
@@ -659,11 +666,10 @@ async function loadCommandSettings(env: Env): Promise<CommandSettings> {
   return defaults;
 }
 
-async function loadCustomCommands(env: Env): Promise<CustomCommandConfig[]> {
-  const row = await env.DB.prepare("SELECT value FROM meta WHERE key='command_settings_json' LIMIT 1").first<{value:string}>();
-  if (!row?.value) return [];
+async function loadCustomCommands(env: Env, raw?:any): Promise<CustomCommandConfig[]> {
+  if(raw===undefined)raw=await readCommandConfig(env);
+  if (!raw) return [];
   try {
-    const raw:any = JSON.parse(row.value);
     if (!Array.isArray(raw?.customCommands)) return [];
     return raw.customCommands.slice(0,100).map((src:any, index:number) => ({
       id: String(src?.id ?? `custom-${index}`).slice(0,80),
@@ -680,13 +686,8 @@ async function loadCustomCommands(env: Env): Promise<CustomCommandConfig[]> {
   } catch { return []; }
 }
 
-async function loadCommandMasterEnabled(env: Env): Promise<boolean> {
-  const row = await env.DB.prepare("SELECT value FROM meta WHERE key='command_settings_json' LIMIT 1").first<{value:string}>();
-  if (!row?.value) return true;
-  try {
-    const raw:any = JSON.parse(row.value);
-    return typeof raw?.masterEnabled === "boolean" ? raw.masterEnabled : true;
-  } catch { return true; }
+function commandMasterEnabled(raw:any):boolean {
+  return typeof raw?.masterEnabled === "boolean" ? raw.masterEnabled : true;
 }
 
 function commandMatchesConfig(cmd: string, cfg: CommandConfig, _masterEnabled: boolean) {
@@ -1583,11 +1584,19 @@ async function handleCommand(env: Env, event: TwitchChatEvent) {
   const display = event.chatter_user_name || login;
   // Count recognized calls once by Twitch message ID, even if a command is denied/cooling down.
   // Never affect execution or EXP/points when analytics storage is unavailable.
-  try { await recordViewerCommand(env,event,cmd); } catch(e) { console.warn("Command statistics unavailable",safeRuntimeError(e)); }
+  // Keep the special cancellation path independent of config/analytics errors.
+  let raw:any=null;
+  let configError:unknown=null;
+  try { raw=await readCommandConfig(env); }
+  catch(e) { configError=e; }
+  if(configError===null){
+    try { await recordViewerCommand(env,event,cmd,raw); } catch(e) { console.warn("Command statistics unavailable",safeRuntimeError(e)); }
+  }
   if (cmd === "!pokecancel") { await handlePokemonTradeCommand(env,event,"pokecancel",parts,display); return; }
   if (cmd === "!pokedecline") return;
-  const settings = await loadCommandSettings(env);
-  const masterEnabled = await loadCommandMasterEnabled(env);
+  if(configError!==null)throw configError;
+  const settings = await loadCommandSettings(env,raw);
+  const masterEnabled = commandMasterEnabled(raw);
 
   // Emergency raffle cancel is resolved before warning/auto-finish and before stream-live
   // gating. If a raffle is active, !cancelraffle must always be able to invalidate it
@@ -1682,7 +1691,7 @@ async function handleCommand(env: Env, event: TwitchChatEvent) {
   if (match?.[0] === "deathsAmount") match = undefined;
   if (!match) {
     // OWN commands use the same independent CLOUD 24/7 / STREAM ON policy as fixed commands.
-    const customCommands = await loadCustomCommands(env);
+    const customCommands = await loadCustomCommands(env,raw);
     const custom = customCommands.find(x => x.enabled &&
       x.aliases.split(",").map(a => a.trim().toLowerCase()).includes(cmd));
     if (custom) {
@@ -1693,7 +1702,7 @@ async function handleCommand(env: Env, event: TwitchChatEvent) {
       };
       if (!commandPermissionAllows(event,env,custom.permission)) return;
       if (!await tryEnterCloudCommandCooldown(env, `custom:${custom.id}`, event.chatter_user_id, cooldownConfig)) return;
-      await sendChat(env, custom.message);
+      await sendChat(env, renderZakole(custom.message,display));
       return;
     }
 
@@ -2399,15 +2408,16 @@ async function awardExpForChat(env: Env, event: TwitchChatEvent, login: string) 
 
 /* Lifetime public counts: the Twitch EventSub message ID is the dedupe key.
    This is independent of the optional verbose cloud_events history. */
-async function recordViewerCommand(env:Env,event:TwitchChatEvent,cmd:string) {
+async function recordViewerCommand(env:Env,event:TwitchChatEvent,cmd:string,raw?:any) {
   const login=norm(event.chatter_user_login),id=String(event.message_id||'').trim();
   if(!id||!login||knownBotLogin(login)||event.chatter_user_id===env.TWITCH_BOT_USER_ID||!/^![a-z0-9_]{1,60}$/i.test(cmd))return;
-  const settings=await loadCommandSettings(env);
+  if(raw===undefined)raw=await readCommandConfig(env);
+  const settings=await loadCommandSettings(env,raw);
   const known=Object.values(settings).some(cfg=>cfg.enabled&&cfg.aliases.split(',').map(x=>x.trim().toLowerCase()).includes(cmd))
     || ['!join','!pokecancel','!pokedecline','!pokeslot','!dcverify'].includes(cmd);
+  const custom=!known&&(await loadCustomCommands(env,raw)).some(x=>x.enabled&&x.aliases.split(',').map(v=>v.trim().toLowerCase()).includes(cmd));
   let external:string[]=[];
-  if(!known)try{external=JSON.parse(await getMetaValue(env,'stats_command_aliases_json')||'[]');}catch{}
-  const custom=known||external.includes(cmd)?false:(await loadCustomCommands(env)).some(x=>x.enabled&&x.aliases.split(',').map(v=>v.trim().toLowerCase()).includes(cmd));
+  if(!known&&!custom)try{const parsed=JSON.parse(await getMetaValue(env,'stats_command_aliases_json')||'[]');if(Array.isArray(parsed))external=parsed;}catch{}
   if(!known&&!custom&&!external.includes(cmd))return;
   await env.DB.prepare("INSERT OR IGNORE INTO stats_viewer_commands(message_id,login,recorded_at_utc) VALUES(?1,?2,?3)").bind(id,login,nowIso()).run();
 }
