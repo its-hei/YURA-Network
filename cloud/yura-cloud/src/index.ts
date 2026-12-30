@@ -59,6 +59,7 @@ type Account = {
   last_write_utc: string;
 };
 
+const CLOUD_VERSION = "3.3.180";
 const PRESENCE_INTERVAL_MINUTES = 10;
 const PRESENCE_SAMPLE_MAX_GAP_SECONDS = 180;
 
@@ -139,7 +140,7 @@ async function cloudStatus(env: Env) {
     if (parsed && typeof parsed === "object") pendingPresence = parsed as PendingPresenceState;
   } catch {}
   return {
-    ok: true, service: "YURA Cloud", version: "3.3.176", regular_commands_ready: true,
+    ok: true, service: "YURA Cloud", version: CLOUD_VERSION, regular_commands_ready: true,
     stream_live: live, stream_started_at_utc: meta.get("stream_started_at_utc") || null,
     last_presence_sample_utc: pendingPresence?.last_sample_utc || meta.get("last_presence_sample_utc") || null,
     present_count: Math.max(0, Number(pendingPresence?.present_count ?? meta.get("presence_count") ?? 0) || 0),
@@ -2531,7 +2532,7 @@ async function handleChatMessage(env: Env, event: TwitchChatEvent) {
   // Under normal conditions the original message/points flow is unchanged.
   try {
     if (!knownBotLogin(login)) {
-      await logCloudEvent(env, "CHAT", login, event.chatter_user_name || login, text);
+      // No raw chat history. Keep only the deduplicated message counter below.
       if (text.startsWith("!")) {
         const token = text.split(/\s+/)[0].toLowerCase();
         await logCloudEvent(env, "COMMAND", login, event.chatter_user_name || login, token);
@@ -3420,8 +3421,10 @@ async function readSharedSnapshot(env:Env,key:string,load:()=>Promise<Response>)
     }
     const response=(x:Snapshot)=>new Response(x.body,{headers:{"content-type":"application/json; charset=utf-8","access-control-allow-origin":"*","cache-control":"no-store"}});
     const live=(await getMetaValue(env,"stream_live"))==="1";
-    const heavy=["public_stats","viewer_analytics_v2","points_stats_v2","chat_summary_v2"].includes(key);
-    const ttl=(heavy?(live?15:60):(live?5:60))*60000;
+    // Heavy history reports are intentionally slower than balances/leaderboards.
+    // The incremental message counter remains separately cached.
+    const heavy=["public_stats","viewer_analytics_v2","points_stats_v2"].includes(key);
+    const ttl=(heavy?(live?30:120):key==="chat_summary_v2"?(live?15:60):(live?5:60))*60000;
     if(prior&&prior.month===month&&prior.live===live&&now-prior.at<ttl)return response(prior);
     const claim=await env.DB.prepare(`INSERT INTO meta(key,value) VALUES(?1,?2)
       ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE CAST(meta.value AS INTEGER)<=?3`)
@@ -4683,9 +4686,9 @@ export default {
         // and can succeed while the account's row read quota blocks real queries.
         const probe=await env.DB.prepare("SELECT value FROM meta WHERE key='viewer_analytics_started_at'").first<{value:string}>();
         if(!probe?.value)throw new Error("D1 viewer analytics schema not initialized");
-        return json({ ok:true, service:"YURA Cloud", version:"3.3.179", mode:"minimal", message:"READY" });
+        return json({ ok:true, service:"YURA Cloud", version:CLOUD_VERSION, mode:"minimal", message:"READY" });
       } catch (e:any) {
-        return json({ ok:false, service:"YURA Cloud", version:"3.3.179", mode:"minimal", message:`D1 unavailable: ${String(e?.message ?? e)}` }, 503);
+        return json({ ok:false, service:"YURA Cloud", version:CLOUD_VERSION, mode:"minimal", message:`D1 unavailable: ${String(e?.message ?? e)}` }, 503);
       }
     }
     if (url.pathname === "/api/status" && req.method === "GET") return json(await cloudStatus(env));
@@ -4776,7 +4779,7 @@ export default {
       }
       return new Response("ok",{status:202});
     }
-    return json({ service:"YURA Cloud", version:"3.3.179", endpoints:["/health","/api/status","/api/accounts","/api/points-reset","/api/leaderboard-revision","/api/leaderboard","/api/levels-revision","/api/levels","/api/discord-member-check","/api/command-settings","/api/discord-member-leave-settings","/api/oauth-sync","/api/community-watch-settings","/api/cloud-runtime-settings","/api/death-state","/api/dashboard","/eventsub"] });
+    return json({ service:"YURA Cloud", version:CLOUD_VERSION, endpoints:["/health","/api/status","/api/accounts","/api/points-reset","/api/leaderboard-revision","/api/leaderboard","/api/levels-revision","/api/levels","/api/discord-member-check","/api/command-settings","/api/discord-member-leave-settings","/api/oauth-sync","/api/community-watch-settings","/api/cloud-runtime-settings","/api/death-state","/api/dashboard","/eventsub"] });
     })();
     } finally { nativeCtx.waitUntil(Promise.allSettled(pending).then(()=>scope.finish())); }
   },

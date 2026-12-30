@@ -8,7 +8,10 @@ public=source.split("async function apiYuraPublicStats",1)[1].split("/* Channel 
 assert "stats_chat_messages" not in viewer and "stats_chat_messages" not in public
 assert "viewer_analytics_attendance WHERE started_at_utc>=?1" in viewer
 assert "getChatSummary(env)" in viewer and "getChatSummary(env)" in public
-assert 'const ttl=(heavy?(live?15:60):(live?5:60))*60000;' in source
+assert 'const ttl=(heavy?(live?30:120):key==="chat_summary_v2"?(live?15:60):(live?5:60))*60000;' in source
+assert 'logCloudEvent(env, "CHAT"' not in source
+assert 'const newMessage=await countStatisticsChat(env,event,login);' in source
+assert 'SELECT value FROM meta WHERE key=\'viewer_analytics_started_at\'' in source
 for route,key in (("apiViewerAnalytics","viewer_analytics_v2"),("apiPointHistoryStats","points_stats_v2")):
     method=source.split("async function "+route,1)[1].split("\n}",1)[0]
     assert method.index("requireBroadcasterToken") < method.index("readSharedSnapshot")
