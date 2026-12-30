@@ -5,7 +5,7 @@ import { syncDiscordAutoRoles,getDiscordAutoRoles,saveDiscordAutoRoles } from ".
 import { ffxivNewsAdmin, scheduleFfxivNews } from "./ffxiv-news";
 
 import { usageScope,measureUsage,usageRoute } from "./usage-telemetry";
-import { renderZakole } from "./zakole";
+import { renderZakole, normalizeZakoleRange, type ZakoleRange } from "./zakole";
 
 interface Env {
   DB: D1Database;
@@ -60,7 +60,7 @@ type Account = {
   last_write_utc: string;
 };
 
-const CLOUD_VERSION = "3.3.181";
+const CLOUD_VERSION = "3.3.182";
 const PRESENCE_INTERVAL_MINUTES = 10;
 const PRESENCE_SAMPLE_MAX_GAP_SECONDS = 180;
 
@@ -573,6 +573,7 @@ type CommandConfig = {
 type CommandSettings = Record<string, CommandConfig>;
 
 type CustomCommandConfig = {
+  zakoleRange?: ZakoleRange;
   id: string;
   enabled: boolean;
   aliases: string;
@@ -676,6 +677,7 @@ async function loadCustomCommands(env: Env, raw?:any): Promise<CustomCommandConf
       enabled: typeof src?.enabled === "boolean" ? src.enabled : true,
       aliases: normalizeAliases(src?.aliases, ""),
       message: String(src?.message ?? "").slice(0,500),
+      ...(src?.zakoleRange != null ? {zakoleRange:normalizeZakoleRange(src.zakoleRange)} : {}),
       userCooldown: Math.max(0, Math.min(3600, Math.trunc(Number(src?.userCooldown ?? 0) || 0))),
       globalCooldown: Math.max(0, Math.min(3600, Math.trunc(Number(src?.globalCooldown ?? 0) || 0))),
       permission: normalizePermission(src?.permission, "EVERYONE"),
@@ -1702,7 +1704,7 @@ async function handleCommand(env: Env, event: TwitchChatEvent) {
       };
       if (!commandPermissionAllows(event,env,custom.permission)) return;
       if (!await tryEnterCloudCommandCooldown(env, `custom:${custom.id}`, event.chatter_user_id, cooldownConfig)) return;
-      await sendChat(env, renderZakole(custom.message,display));
+      await sendChat(env, renderZakole(custom.message,display,custom.zakoleRange));
       return;
     }
 
@@ -4561,6 +4563,7 @@ async function handleCommandSettings(req: Request, env: Env) {
         enabled: typeof src?.enabled === "boolean" ? src.enabled : true,
         aliases: normalizeAliases(src?.aliases, ""),
         message: String(src?.message ?? "").slice(0,500),
+      ...(src?.zakoleRange != null ? {zakoleRange:normalizeZakoleRange(src.zakoleRange)} : {}),
         userCooldown: Math.max(0,Math.min(3600,Math.trunc(Number(src?.userCooldown ?? 0)||0))),
         globalCooldown: Math.max(0,Math.min(3600,Math.trunc(Number(src?.globalCooldown ?? 0)||0))),
         permission: normalizePermission(src?.permission, "EVERYONE"),

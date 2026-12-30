@@ -154,14 +154,14 @@ jobs:
           BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          # Narrow emergency exception: 0029 and the binding config are known
-          # from the successful 3.3.178 deployment. No new schema/config changes.
-          deployed='3b208b12f2edc67bea698fdbdfaf951c355f93f3'
-          expected_parent='5ac64156276dd75426409675320c01864c243c56'
+          # Code-only follow-up to 3.3.181: verify the exact parent and unchanged
+          # schema/bindings from the last verified deployment; no D1 migration calls.
+          deployed='2ecf79ab7394c4ee2a25369a44fa069f1d6da49f'
+          expected_parent='7688fed05a3d78fa67b877f87b01db087924494a'
           if [[ "$BEFORE" == "$expected_parent" && "$(git rev-parse HEAD^)" == "$expected_parent" ]] &&
              git merge-base --is-ancestor "$deployed" HEAD &&
              git diff --quiet "$deployed" HEAD -- migrations wrangler.toml &&
-             grep -Fq 'const CLOUD_VERSION = "3.3.181";' src/index.ts; then
+             grep -Fq 'const CLOUD_VERSION = "3.3.182";' src/index.ts; then
             echo 'code_only=true' >> "$GITHUB_OUTPUT"
             echo '::warning::Verified code-only quota hotfix; no migrations or binding changes. D1 remains subject to quota.'
           else

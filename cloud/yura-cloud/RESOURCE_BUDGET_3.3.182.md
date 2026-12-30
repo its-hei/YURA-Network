@@ -1,0 +1,5 @@
+# 3.3.182 Zakole range resource review
+- Range fields ride in the existing command settings JSON and the existing single read of that config; no new query, index, schema, per-viewer state, timer, network fan-out or retry. One random draw per command; one standard chat reply. Existing chat stats/accrual remain unchanged, so unlimited spam can still consume the baseline quota.
+- An explicit desktop range change uses the normal settings endpoint once via existing debounce; normal authentication, synchronization and identical meta write suppression remain. No new request for old configs, default 0–15 cm.
+- 1,000 invocations: incremental requests and D1 rows vs 3.3.181 = 0, aside from unchanged baseline; one normal Worker CI/deploy, up to 8 existing health probes. Code-only migration guard proves no schema/binding changes since verified deploy.
+- Existing production D1 daily read quota blocked at last verification, account-wide current totals/24h forecast unavailable; not SAFE. No load test or paid upgrade. Verify health and usage after reset; report degraded if quota blocked.
