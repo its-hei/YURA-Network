@@ -11,7 +11,7 @@
   const board = document.createElement('section');
   board.id = 'gainsViews';
   board.className = 'gains-table-panel';
-  board.setAttribute('aria-label','Miesięczny ranking EXP i zwycięzcy');
+  board.setAttribute('aria-label','Miesięczny ranking EXP i historia rekordów');
   board.hidden = true;
   board.innerHTML =
     '<div class="gains-table-toolbar">' +
@@ -19,7 +19,7 @@
         '<button type="button" class="gains-table-tab active" data-gains-view="ranking" role="tab" aria-selected="true">' +
           'Ranking <span class="gains-tab-count" id="gainsRankingCount">0</span></button>' +
         '<button type="button" class="gains-table-tab" data-gains-view="winners" role="tab" aria-selected="false">' +
-          'Zwycięzcy <span class="gains-tab-count" id="gainsWinnersCount">0</span></button>' +
+          'Historia rekordów <span class="gains-tab-count" id="gainsWinnersCount">0</span></button>' +
       '</div>' +
       '<span class="gains-table-sort" id="gainsTableSort">↓ EXP malejąco</span>' +
     '</div>' +
@@ -37,22 +37,22 @@
   const vipCard = document.createElement('aside');
   vipCard.id = 'gainsLastWinnerCard';
   vipCard.className = 'gains-last-winner-card';
-  vipCard.setAttribute('aria-label','Ostatni zwycięzca miesięcznego VIP-a');
+  vipCard.setAttribute('aria-label','Aktualny rekord GAINS VIP');
   vipCard.hidden = true;
   vipCard.innerHTML =
     '<div class="gains-last-winner-top">' +
-      '<div class="gains-last-winner-kicker"><span aria-hidden="true">★</span> OSTATNI ZWYCIĘZCA VIP</div>' +
+      '<div class="gains-last-winner-kicker"><span aria-hidden="true">★</span> AKTUALNY GAINS VIP</div>' +
       '<div class="gains-last-winner-person">' +
         '<span class="gains-last-winner-avatar"><span id="gainsWinnerInitials">GE</span>' +
           '<img id="gainsWinnerAvatar" alt="" loading="lazy" decoding="async"></span>' +
-        '<div class="gains-last-winner-identity"><strong id="gainsWinnerName">wielki_gekon_expiciel</strong>' +
-          '<small id="gainsWinnerSource">Wskazany przez właściciela kanału</small></div>' +
+        '<div class="gains-last-winner-identity"><strong id="gainsWinnerName">—</strong>' +
+          '<small id="gainsWinnerSource">Oczekiwanie na Cloud</small></div>' +
       '</div>' +
     '</div>' +
     '<div class="gains-last-winner-result">' +
-      '<span class="gains-last-winner-label">WYNIK ZWYCIĘSKIEGO MIESIĄCA</span>' +
+      '<span class="gains-last-winner-label">REKORD MIESIĘCZNEGO EXP</span>' +
       '<strong class="gains-last-winner-points" id="gainsWinnerWinningExp">—</strong>' +
-      '<span class="gains-last-winner-detail" id="gainsWinnerWinningNote">Brak potwierdzonego wyniku zakończonego miesiąca.</span>' +
+      '<span class="gains-last-winner-detail" id="gainsWinnerWinningNote">Brak potwierdzonego rekordu.</span>' +
       '<span class="gains-last-winner-live" id="gainsWinnerCurrentRank"></span>' +
     '</div>';
   topSide?.after(vipCard);
@@ -67,35 +67,13 @@
   let datedSnapshot = false;
 
   function drawWinnerPanel(){
-    const month = currentMonth();
-    const data = liveData?.monthlyVip || null;
-    const granted = data?.current?.status==='granted' ? data.current : null;
-    const past = Array.isArray(data?.history) ? data.history
-      .filter(item=>item?.status==='granted' &&
-        /^\d{4}-\d{2}$/.test(String(item.wonMonth||item.won_month||'')) &&
-        String(item.wonMonth||item.won_month)<month)
-      .sort((a,b)=>String(b.wonMonth||b.won_month).localeCompare(String(a.wonMonth||a.won_month)))[0]
-      : null;
-    // User-confirmed current VIP; use a verified Cloud winner once available.
-    const winner = granted || past || {
-      login:'wielki_gekon_expiciel',name:'wielki_gekon_expiciel',
-      source:'Wskazany przez właściciela kanału'
-    };
-    const winnerLogin = identity(winner);
-    winnerName.textContent = display(winner);
-    winnerSource.textContent = granted || past
-      ? 'Miesięczny VIP • zwycięzca za '+String(winner.wonMonth||winner.won_month||'poprzedni miesiąc')
-      : 'Obecny VIP • wskazany przez właściciela kanału';
-    const winningRaw = winner.gainedExp ?? winner.gained_exp ??
-      winner.winningExp ?? winner.winning_exp ?? null;
-    const hasWinningExp = winningRaw!==null &&
-      Number.isFinite(Number(winningRaw)) && Number(winningRaw)>=0 &&
-      Boolean(granted||past);
-    winnerWinningExp.textContent = hasWinningExp
-      ? '+'+fmt.format(Number(winningRaw))+' EXP' : '—';
-    winnerWinningNote.textContent = hasWinningExp
-      ? 'Potwierdzony wynik zakończonego miesiąca.'
-      : 'Wynik zwycięstwa nie jest jeszcze udostępniany przez Cloud.';
+    const winner=liveData?.gainsVip?.current||null;
+    const winnerLogin=identity(winner);
+    winnerName.textContent=display(winner);
+    const confirmed=winner?.status==='granted';
+    winnerSource.textContent=winner?'Rekord • '+String(winner.recordMonth||'—')+(confirmed?' • VIP':' • status Twitch niepotwierdzony'):'Brak danych Cloud';
+    winnerWinningExp.textContent=winner&&Number.isFinite(Number(winner.recordExp))?'+'+fmt.format(Number(winner.recordExp))+' EXP':'—';
+    winnerWinningNote.textContent=confirmed?'VIP do czasu pobicia rekordu.':winner?'Rekord zapisany; status VIP wymaga synchronizacji.':'Brak potwierdzonego rekordu.';
     // Placement always refers to the unfiltered list (VIPs and moderators included).
     const allRanks = rankingRows.slice().sort((a,b)=>Number(b.points)-Number(a.points));
     const fullPlace = allRanks.findIndex(row=>identity(row)===winnerLogin);
@@ -103,7 +81,7 @@
       ? 'Obecne miejsce w pełnym rankingu: #'+fmt.format(fullPlace+1)+
         (datedSnapshot?' • odczyt 26.10':'')
       : 'Obecne miejsce: brak w dostępnych danych rankingu';
-    const portrait = rankingRows.find(row=>identity(row)===winnerLogin) || winner;
+    const portrait = liveData?.gains?.find(row=>identity(row)===winnerLogin) || rankingRows.find(row=>identity(row)===winnerLogin) || winner || {};
     const imageKey=winnerLogin+':'+String(portrait.avatarMode||'')+':'+String(portrait.pokemonId||'');
     if (winnerImageLogin!==imageKey) {
       winnerImageLogin=imageKey;
@@ -193,12 +171,11 @@
     measure.className = 'gains-board-value';
     const val = document.createElement('strong');
     val.textContent = winner
-      ? fmt.format(Number(entry.wins))
+      ? '+'+fmt.format(Number(entry.recordExp)||0)
       : '+' + fmt.format(Math.max(0,Number(entry.points)||0));
     const unit = document.createElement('small');
-    const wins = Number(entry.wins)||0;
     unit.textContent = winner
-      ? (wins === 1?'WYGRANY MIESIĄC':wins < 5?'WYGRANE MIESIĄCE':'WYGRANYCH MIESIĘCY')
+      ? String(entry.recordMonth||'—')+' · EXP'
       : 'EXP';
     measure.append(val,unit);
     el.append(pos,makeImage(entry),person,measure);
@@ -219,30 +196,9 @@
     return parts.find(p=>p.type==='year').value + '-' + parts.find(p=>p.type==='month').value;
   }
   function confirmedWinners() {
-    const monthly = liveData?.monthlyVip;
-    const current = currentMonth();
-    // The API's winners summary is authoritative; if month detail is supplied,
-    // reject unfinished months. Never derive a winner from the current TOP 1.
-    if (Array.isArray(monthly?.winners)) {
-      return monthly.winners.filter(x=>{
-        if (!x || !(x.login || x.name)) return false;
-        if (x.month && String(x.month) >= current) return false;
-        return Number.isSafeInteger(Number(x.wins)) && Number(x.wins)>0;
-      }).map(x=>({...x,wins:Number(x.wins)}))
-        .sort((a,b)=>b.wins-a.wins || display(a).localeCompare(display(b),'pl'));
-    }
-    const records = Array.isArray(monthly?.history)?monthly.history:[];
-    const map = new Map();
-    for (const item of records) {
-      const month = String(item?.wonMonth || item?.won_month || '');
-      const who = identity(item);
-      if (item?.status !== 'granted' || !validLogin(item) ||
-          !/^\d{4}-\d{2}$/.test(month) || month >= current) continue;
-      const prior = map.get(who) || {login:who,name:display(item),wins:0,months:[]};
-      if (!prior.months.includes(month)) { prior.months.push(month); prior.wins++; }
-      map.set(who,prior);
-    }
-    return [...map.values()].sort((a,b)=>b.wins-a.wins||display(a).localeCompare(display(b),'pl'));
+    const history=liveData?.gainsVip?.history;
+    return Array.isArray(history)?history.filter(x=>validLogin(x)&&Number(x.recordExp)>0)
+      .sort((a,b)=>Number(b.recordExp)-Number(a.recordExp)):liveData?.gainsVip?.current?[liveData.gainsVip.current]:[];
   }
   function render() {
     const all = rankingRows.slice().sort((a,b)=>Number(b.points)-Number(a.points));
@@ -252,8 +208,8 @@
     countRanking.textContent = String(topTen.length);
     countWinners.textContent = String(champions.length);
     const viewingWinners = section === 'winners';
-    sort.textContent = viewingWinners ? '↓ Liczba zwycięstw' : '↓ EXP malejąco';
-    scoreHead.textContent = viewingWinners ? 'WYGRANE MIESIĄCE' : 'ZDOBYTY EXP';
+    sort.textContent = viewingWinners ? '↓ Rekord EXP' : '↓ EXP malejąco';
+    scoreHead.textContent = viewingWinners ? 'REKORD EXP' : 'ZDOBYTY EXP';
 
     const term = (search?.value||'').trim().toLocaleLowerCase('pl-PL');
     const entries = viewingWinners ? champions : topTen;
@@ -262,8 +218,8 @@
       : entries;
     if (!shown.length) {
       if (term) showEmpty('Nie znaleziono widza','Spróbuj zmienić wyszukiwaną nazwę.');
-      else if (viewingWinners) showEmpty('Oczekujemy na pierwszego zwycięzcę',
-        'Pierwszy okres GAINS rozpoczął się 25 października 2026. Wygrane miesiące pojawią się tu dopiero po zakończeniu okresu i potwierdzeniu nagrody.');
+      else if (viewingWinners) showEmpty('Brak historii rekordów',
+        'Historia pokazuje rekordy od uruchomienia systemu rekordowego VIP-a.');
       else showEmpty(missing?'Cloud nie przekazuje miesięcznego EXP':'Brak wyników GAINS',
         'Wyniki pojawią się po opublikowaniu zweryfikowanego miesięcznego EXP.');
       return;

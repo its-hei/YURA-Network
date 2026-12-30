@@ -43,7 +43,7 @@ type TwitchChatEvent = {
   chatter_user_name: string;
   message_id?: string;
   message: { text: string };
-  badges?: Array<{ set_id: string; id: string }>;
+  badges?: Array<{ set_id: string; id: string; info?: string }>;
 };
 
 type Account = {
@@ -139,7 +139,7 @@ async function cloudStatus(env: Env) {
     if (parsed && typeof parsed === "object") pendingPresence = parsed as PendingPresenceState;
   } catch {}
   return {
-    ok: true, service: "YURA Cloud", version: "3.3.175", regular_commands_ready: true,
+    ok: true, service: "YURA Cloud", version: "3.3.176", regular_commands_ready: true,
     stream_live: live, stream_started_at_utc: meta.get("stream_started_at_utc") || null,
     last_presence_sample_utc: pendingPresence?.last_sample_utc || meta.get("last_presence_sample_utc") || null,
     present_count: Math.max(0, Number(pendingPresence?.present_count ?? meta.get("presence_count") ?? 0) || 0),
@@ -231,7 +231,9 @@ function desiredEventSubSpecs(env: Env, callbackBase: string) {
   return [
     { type: "channel.chat.message", version: "1", condition: { broadcaster_user_id: env.TWITCH_BROADCASTER_ID, user_id: env.TWITCH_BOT_USER_ID }, callback },
     { type: "stream.online", version: "1", condition: { broadcaster_user_id: env.TWITCH_BROADCASTER_ID }, callback },
-    { type: "stream.offline", version: "1", condition: { broadcaster_user_id: env.TWITCH_BROADCASTER_ID }, callback }
+    { type: "stream.offline", version: "1", condition: { broadcaster_user_id: env.TWITCH_BROADCASTER_ID }, callback },
+    { type: "channel.ban", version: "1", condition: { broadcaster_user_id: env.TWITCH_BROADCASTER_ID }, callback },
+    { type: "channel.subscription.message", version: "1", condition: { broadcaster_user_id: env.TWITCH_BROADCASTER_ID }, callback }
   ];
 }
 
@@ -299,6 +301,8 @@ async function ensureEventSub(env: Env, callbackBase: string) {
     env.DB.prepare("INSERT INTO meta(key,value) VALUES('eventsub_last_error',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
       .bind(chatHealthy ? "" : String(chat?.response ?? "channel.chat.message subscription unavailable").slice(0, 1000))
   ]);
+  const timeout=results.find(x=>x.type==="channel.ban");
+  await setMeta(env,"stats_timeout_status",timeout?.subscription_status==="enabled"?"enabled":"unavailable");
   return { ok: chatHealthy, results };
 }
 
@@ -1576,6 +1580,9 @@ async function handleCommand(env: Env, event: TwitchChatEvent) {
   const cmd = parts[0].toLowerCase();
   const login = norm(event.chatter_user_login);
   const display = event.chatter_user_name || login;
+  // Count recognized calls once by Twitch message ID, even if a command is denied/cooling down.
+  // Never affect execution or EXP/points when analytics storage is unavailable.
+  try { await recordViewerCommand(env,event,cmd); } catch(e) { console.warn("Command statistics unavailable",safeRuntimeError(e)); }
   if (cmd === "!pokecancel") { await handlePokemonTradeCommand(env,event,"pokecancel",parts,display); return; }
   if (cmd === "!pokedecline") return;
   const settings = await loadCommandSettings(env);
@@ -2391,6 +2398,33 @@ async function awardExpForChat(env: Env, event: TwitchChatEvent, login: string) 
 
 /* Lifetime public counts: the Twitch EventSub message ID is the dedupe key.
    This is independent of the optional verbose cloud_events history. */
+async function recordViewerCommand(env:Env,event:TwitchChatEvent,cmd:string) {
+  const login=norm(event.chatter_user_login),id=String(event.message_id||'').trim();
+  if(!id||!login||knownBotLogin(login)||event.chatter_user_id===env.TWITCH_BOT_USER_ID||!/^![a-z0-9_]{1,60}$/i.test(cmd))return;
+  const settings=await loadCommandSettings(env);
+  const known=Object.values(settings).some(cfg=>cfg.enabled&&cfg.aliases.split(',').map(x=>x.trim().toLowerCase()).includes(cmd))
+    || ['!join','!pokecancel','!pokedecline','!pokeslot','!dcverify'].includes(cmd);
+  let external:string[]=[];
+  if(!known)try{external=JSON.parse(await getMetaValue(env,'stats_command_aliases_json')||'[]');}catch{}
+  const custom=known||external.includes(cmd)?false:(await loadCustomCommands(env)).some(x=>x.enabled&&x.aliases.split(',').map(v=>v.trim().toLowerCase()).includes(cmd));
+  if(!known&&!custom&&!external.includes(cmd))return;
+  await env.DB.prepare("INSERT OR IGNORE INTO stats_viewer_commands(message_id,login,recorded_at_utc) VALUES(?1,?2,?3)").bind(id,login,nowIso()).run();
+}
+async function recordViewerSubMonths(env:Env,login:string,userId:string,raw:unknown) {
+  const value=Number(raw);
+  if(!login||knownBotLogin(login)||!Number.isInteger(value)||value<1||value>1200)return;
+  // Twitch badge info / resub cumulative_months, not badge artwork ID or guessed start date.
+  await env.DB.prepare(`INSERT INTO stats_viewer_sub_months(login,twitch_user_id,months,observed_at_utc) VALUES(?1,?2,?3,?4)
+    ON CONFLICT(login) DO UPDATE SET months=MAX(months,excluded.months),twitch_user_id=excluded.twitch_user_id,observed_at_utc=excluded.observed_at_utc
+    WHERE excluded.months>=months`).bind(norm(login),userId,value,nowIso()).run();
+}
+async function recordViewerTimeout(env:Env,event:any,id:string) {
+  if(!id||event?.is_permanent!==false||!event?.ends_at)return;
+  const login=norm(String(event?.user_login||''));
+  if(!login||knownBotLogin(login))return;
+  await env.DB.prepare("INSERT OR IGNORE INTO stats_viewer_timeouts(message_id,login,recorded_at_utc) VALUES(?1,?2,?3)").bind(id,login,nowIso()).run();
+  await setMeta(env,"stats_timeout_status","enabled");
+}
 async function countStatisticsChat(env: Env, event: TwitchChatEvent, login: string): Promise<boolean> {
   if (knownBotLogin(login) || event.chatter_user_id===env.TWITCH_BOT_USER_ID) return false;
   const id=String(event.message_id||'').trim();
@@ -2399,6 +2433,10 @@ async function countStatisticsChat(env: Env, event: TwitchChatEvent, login: stri
     (message_id,twitch_user_id,login,display_name,sent_at_utc)
     VALUES(?1,?2,?3,?4,?5)`)
     .bind(id,String(event.chatter_user_id||''),login,String(event.chatter_user_name||login).slice(0,120),nowIso()).run();
+  if(Number(inserted.meta.changes)>0){
+    const info=event.badges?.find(x=>x.set_id==='subscriber'||x.set_id==='founder')?.info;
+    if(info)try{await recordViewerSubMonths(env,login,String(event.chatter_user_id||''),info);}catch(e){console.warn("Subscriber statistics unavailable",safeRuntimeError(e));}
+  }
   return Number(inserted.meta.changes)>0;
 }
 
@@ -2481,6 +2519,7 @@ async function handleChatMessage(env: Env, event: TwitchChatEvent) {
   if (!login || event.chatter_user_id === env.TWITCH_BOT_USER_ID) return;
   const text = String(event.message?.text ?? "").trim();
   if (/^!dcverify(?:\s|$)/i.test(text)) {
+    try { await recordViewerCommand(env,event,'!dcverify'); } catch {}
     try {
       const result = await verifyOnboardingChat(env,login,event.chatter_user_id,text);
       if (result) await sendChat(env,result,event.message_id);
@@ -3349,10 +3388,12 @@ async function readSharedSnapshot(env:Env,key:string,load:()=>Promise<Response>)
     const metaKey="read_snapshot_v1_"+key,leaseKey=metaKey+"_lease";
     let prior:Snapshot|null=null;
     try{const raw=await getMetaValue(env,metaKey);if(raw)prior=JSON.parse(raw);}catch{}
-    if(key==="ranking" && prior && JSON.parse(prior.body)?.schemaVersion!==5) prior=null;
+    if(prior && (key==="ranking"||key==="public_stats")) {
+      try {const v=JSON.parse(prior.body);if(key==="ranking"?(v?.schemaVersion!==5||!Array.isArray(v?.gainsVip?.history)):v?.schemaVersion!==2)prior=null;}catch{prior=null;}
+    }
     const response=(x:Snapshot)=>new Response(x.body,{headers:{"content-type":"application/json; charset=utf-8","access-control-allow-origin":"*","cache-control":"no-store"}});
     const live=(await getMetaValue(env,"stream_live"))==="1";
-    const ttl=(live?5:60)*60000;
+    const ttl=(key==="public_stats"?(live?2:5):(live?5:60))*60000;
     if(prior&&prior.month===month&&prior.live===live&&now-prior.at<ttl)return response(prior);
     const claim=await env.DB.prepare(`INSERT INTO meta(key,value) VALUES(?1,?2)
       ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE CAST(meta.value AS INTEGER)<=?3`)
@@ -3366,7 +3407,7 @@ async function readSharedSnapshot(env:Env,key:string,load:()=>Promise<Response>)
       const raw=await getMetaValue(env,metaKey);
       if(raw){
         const latest:Snapshot=JSON.parse(raw);
-        if(latest.month===month&&latest.live===live&&now-latest.at<ttl&&(key!=="ranking"||JSON.parse(latest.body)?.schemaVersion===5))return response(latest);
+        if(latest.month===month&&latest.live===live&&now-latest.at<ttl&&(key!=="ranking"||(JSON.parse(latest.body)?.schemaVersion===5&&Array.isArray(JSON.parse(latest.body)?.gainsVip?.history)))&&(key!=="public_stats"||JSON.parse(latest.body)?.schemaVersion===2))return response(latest);
       }
       const result=await load();
       if(!result.ok)return result;
@@ -3582,6 +3623,11 @@ async function gainsVipCandidates(env:Env,month:string) {
     .bind(month,String(env.TWITCH_BROADCASTER_ID||''),String(env.TWITCH_BOT_USER_ID||'')).all<any>();
   return (result.results||[]).filter(r=>!knownBotLogin(r.login));
 }
+async function storeGainsVipRecord(env:Env,login:string,name:string,month:string,exp:number){
+  await env.DB.prepare(`INSERT INTO gains_record_vip_history(login,display_name,record_month,record_exp,updated_at_utc)
+    VALUES(?1,?2,?3,?4,?5) ON CONFLICT(login,record_month) DO UPDATE SET record_exp=MAX(record_exp,excluded.record_exp),display_name=excluded.display_name,updated_at_utc=excluded.updated_at_utc`)
+    .bind(login,name,month,exp,nowIso()).run();
+}
 async function cleanupGainsVip(env:Env,state:GainsVipState,roles:Awaited<ReturnType<typeof loadChannelRoles>>) {
   if(!state.cleanup_uid || state.cleanup_uid===state.twitch_user_id) return;
   const permanent=await env.DB.prepare('SELECT 1 FROM vip_permanent_awards WHERE login=?1 OR twitch_user_id=?2').bind(state.cleanup_login,state.cleanup_uid).first();
@@ -3629,6 +3675,7 @@ async function syncGainsRecordVip(env:Env):Promise<void> {
       await env.DB.prepare("UPDATE gains_record_vip SET record_exp=?1,record_month=?2,updated_at_utc=?3 WHERE id=1 AND login=?4")
         .bind(holder.gain_exp,holder.month_key,nowIso(),state.login).run();
       state={...state,record_exp:Number(holder.gain_exp),record_month:String(holder.month_key)};
+      await storeGainsVipRecord(env,state.login,state.display_name,state.record_month,state.record_exp);
       await env.DB.prepare("DELETE FROM meta WHERE key='read_snapshot_v1_ranking'").run();
     }
     const candidate=candidates.find(r=>r.login!==state?.login &&
@@ -3657,6 +3704,7 @@ async function syncGainsRecordVip(env:Env):Promise<void> {
     cachedChannelRoleSets=null;
     await env.DB.prepare("DELETE FROM meta WHERE key='read_snapshot_v1_ranking'").run();
     const updated=await readGainsVip(env);
+    if(updated)await storeGainsVipRecord(env,updated.login,updated.display_name,updated.record_month,updated.record_exp);
     if(updated?.cleanup_uid) {
       const fresh=await loadChannelRoles(env);
       if(fresh.vipStatus==='fresh'&&fresh.modStatus==='fresh')await cleanupGainsVip(env,updated,fresh);
@@ -3696,10 +3744,14 @@ async function apiYuraPublicStats(env:Env):Promise<Response> {
       FROM stats_gamble_all GROUP BY login
     )
     SELECT a.login,a.display_name,a.twitch_user_id,c.messages,a.points,
+      sub.months AS sub_months,
+      COALESCE((SELECT COUNT(*) FROM stats_viewer_commands v WHERE v.login=a.login),0) AS commands,
+      COALESCE((SELECT COUNT(*) FROM stats_viewer_timeouts v WHERE v.login=a.login),0) AS timeouts,
       a.watch_seconds+a.watch_seed_seconds AS watch_seconds,
       COALESCE(g.wins,0) AS wins,COALESCE(g.losses,0) AS losses
     FROM accounts a JOIN counts c ON c.login=a.login
     LEFT JOIN gamble g ON g.login=a.login
+    LEFT JOIN stats_viewer_sub_months sub ON sub.login=a.login
     WHERE c.messages>=?1 AND a.login NOT IN (${RANKING_BOT_LOGINS.map(x=>`'${x}'`).join(',')})
     ORDER BY c.messages DESC,a.login COLLATE NOCASE ASC LIMIT 500`)
     .bind(minimum).all<any>();
@@ -3727,6 +3779,8 @@ async function apiYuraPublicStats(env:Env):Promise<Response> {
     (SELECT MIN(sent_at_utc) FROM stats_chat_messages) AS first_chat`).first<any>();
   const started=await getMetaValue(env,'stats_started_at_utc');
   const stream=await getMetaValue(env,'stream_live');
+  const timeoutReady=(await getMetaValue(env,'stats_timeout_status'))==='enabled';
+  const extraTrackedSince=await getMetaValue(env,'stats_extra_started_at_utc');
   const viewers=(rows.results||[]).map((r:any)=>({
     login:String(r.login),name:String(r.display_name||r.login),
     messages:Math.max(0,Number(r.messages)||0),
@@ -3735,9 +3789,12 @@ async function apiYuraPublicStats(env:Env):Promise<Response> {
     followedAt:followers.get('id:'+String(r.twitch_user_id||'')) ||
       followers.get('login:'+norm(String(r.login))) || null,
     gambleAllWins:Math.max(0,Number(r.wins)||0),
-    gambleAllLosses:Math.max(0,Number(r.losses)||0)
+    gambleAllLosses:Math.max(0,Number(r.losses)||0),
+    subMonths:r.sub_months==null?null:Number(r.sub_months),
+    timeouts:timeoutReady||Number(r.timeouts)>0?Number(r.timeouts):null,
+    commands:Number(r.commands)||0
   }));
-  return json({schemaVersion:1,minMessages:minimum,updatedAt:nowIso(),
+  return json({schemaVersion:2,minMessages:minimum,updatedAt:nowIso(),extraTrackedSince,timeoutStatus:timeoutReady?"enabled":"unavailable",
     trackedSince:started||totals?.first_chat||null,
     source:'YURA Cloud EventSub / YURA follower sync',
     channel:{messages:Math.max(0,Number(totals?.messages)||0),eligibleViewers:viewers.length,
@@ -4038,11 +4095,13 @@ async function apiYuraRanking(env:Env):Promise<Response> {
     } : null,
     permanentVipWinners:Math.max(0,Number(vipWinners?.total)||0)
   };
+  const vipHistory=await env.DB.prepare("SELECT login,display_name,record_month,record_exp FROM gains_record_vip_history ORDER BY record_exp DESC,record_month DESC LIMIT 100").all<any>();
   return json({schemaVersion:5,month,updatedAt:nowIso(),source:'YURA Cloud',records,
     twitchRoles:{status:roles.vipStatus==='fresh'&&roles.modStatus==='fresh'?'fresh':'partial',
       vips:{status:roles.vipStatus,syncedAt:roles.vipStatus==='fresh'?roles.syncedAt:null},
       moderators:{status:roles.modStatus,syncedAt:roles.modStatus==='fresh'?roles.syncedAt:null}},
-    gainsVip:{current:activeVip ? {login:activeVip.login,name:activeVip.display_name,recordMonth:activeVip.record_month,recordExp:activeVip.record_exp,status:vipRecordStatus}:null},
+    gainsVip:{current:activeVip ? {login:activeVip.login,name:activeVip.display_name,recordMonth:activeVip.record_month,recordExp:activeVip.record_exp,status:vipRecordStatus}:null,
+      history:(vipHistory.results||[]).map(x=>({login:x.login,name:x.display_name,recordMonth:x.record_month,recordExp:Number(x.record_exp)}))},
     monthlyVip:{current:activeVip ? {login:activeVip.login,name:activeVip.display_name,wonMonth:activeVip.record_month,activeMonth:month,recordExp:activeVip.record_exp,status:vipRecordStatus}:null},
     gains:[...entries].sort((a,b)=>b.monthlyExp-a.monthlyExp||b.gains-a.gains||b.exp-a.exp||a.name.localeCompare(b.name)),
     level:[...entries].sort((a,b)=>b.level-a.level||b.exp-a.exp||a.name.localeCompare(b.name)),
@@ -4346,6 +4405,10 @@ async function handleCommandSettings(req: Request, env: Env) {
     }
   }
   await setMeta(env,"command_settings_json",JSON.stringify(clean));
+  if(Array.isArray(body?.statsCommandAliases)){
+    const aliases=[...new Set<string>(body.statsCommandAliases.map((x:unknown)=>String(x).trim().toLowerCase()).filter((x:string)=>/^![a-z0-9_]{1,60}$/.test(x)))].slice(0,1000);
+    await setMeta(env,"stats_command_aliases_json",JSON.stringify(aliases));
+  }
   return json({ok:true,updated_at_utc:nowIso()});
 }
 
@@ -4445,9 +4508,9 @@ export default {
         // Tiny D1 probe: unlike /api/status this does not scan application tables, but it
         // still detects quota exhaustion / D1 outages so Desktop can switch to local fallback.
         await env.DB.prepare("SELECT 1 AS ok").first();
-        return json({ ok:true, service:"YURA Cloud", version:"3.3.175", mode:"minimal", message:"READY" });
+        return json({ ok:true, service:"YURA Cloud", version:"3.3.176", mode:"minimal", message:"READY" });
       } catch (e:any) {
-        return json({ ok:false, service:"YURA Cloud", version:"3.3.175", mode:"minimal", message:`D1 unavailable: ${String(e?.message ?? e)}` }, 503);
+        return json({ ok:false, service:"YURA Cloud", version:"3.3.176", mode:"minimal", message:`D1 unavailable: ${String(e?.message ?? e)}` }, 503);
       }
     }
     if (url.pathname === "/api/status" && req.method === "GET") return json(await cloudStatus(env));
@@ -4501,6 +4564,7 @@ export default {
       if (kind === "revocation") {
         const subType = String(payload?.subscription?.type ?? "");
         const status = String(payload?.subscription?.status ?? "revoked");
+        if(subType==="channel.ban") ctx.waitUntil(setMeta(env,"stats_timeout_status","unavailable"));
         if (subType === "channel.chat.message")
           ctx.waitUntil(env.DB.batch([
             env.DB.prepare("INSERT INTO meta(key,value) VALUES('eventsub_chat_status',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(status),
@@ -4517,6 +4581,15 @@ export default {
         })());
         return new Response("ok",{status:202});
       }
+      if(kind==="notification"&&payload?.subscription?.type==="channel.ban"){
+        ctx.waitUntil(recordViewerTimeout(env,payload.event,req.headers.get("Twitch-Eventsub-Message-Id")||"").catch(e=>console.warn("Timeout statistics unavailable",safeRuntimeError(e))));
+        return new Response("ok",{status:202});
+      }
+      if(kind==="notification"&&payload?.subscription?.type==="channel.subscription.message"){
+        const ev=payload.event||{};
+        ctx.waitUntil(recordViewerSubMonths(env,norm(String(ev.user_login||"")),String(ev.user_id||""),ev.cumulative_months).catch(e=>console.warn("Sub statistics unavailable",safeRuntimeError(e))));
+        return new Response("ok",{status:202});
+      }
       if (kind === "notification" && payload?.subscription?.type === "stream.online") {
         ctx.waitUntil(handleCloudStreamOnline(env,payload?.event ?? {}));
         return new Response("ok",{status:202});
@@ -4527,7 +4600,7 @@ export default {
       }
       return new Response("ok",{status:202});
     }
-    return json({ service:"YURA Cloud", version:"3.3.175", endpoints:["/health","/api/status","/api/accounts","/api/points-reset","/api/leaderboard-revision","/api/leaderboard","/api/levels-revision","/api/levels","/api/discord-member-check","/api/command-settings","/api/discord-member-leave-settings","/api/oauth-sync","/api/community-watch-settings","/api/cloud-runtime-settings","/api/death-state","/api/dashboard","/eventsub"] });
+    return json({ service:"YURA Cloud", version:"3.3.176", endpoints:["/health","/api/status","/api/accounts","/api/points-reset","/api/leaderboard-revision","/api/leaderboard","/api/levels-revision","/api/levels","/api/discord-member-check","/api/command-settings","/api/discord-member-leave-settings","/api/oauth-sync","/api/community-watch-settings","/api/cloud-runtime-settings","/api/death-state","/api/dashboard","/eventsub"] });
     })();
     } finally { nativeCtx.waitUntil(Promise.allSettled(pending).then(()=>scope.finish())); }
   },

@@ -12,7 +12,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@700;800;900&family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css?v=136">
+  <link rel="stylesheet" href="styles.css?v=137">
   <link rel="stylesheet" href="yura-ranking-tabs.css?v=122">
 </head>
 <body>
@@ -235,11 +235,11 @@
       </div>
 
       <div class="about-links">
-        <a href="https://twitch.tv/heiyeshi" target="_blank" rel="noreferrer" class="about-link-card">
+        <a id="aboutTwitchLink" href="https://twitch.tv/heiyeshi" target="_blank" rel="noreferrer" class="about-link-card">
           <span>TWITCH //</span>
           <strong>twitch.tv/heiyeshi</strong>
         </a>
-        <a href="https://discord.gg/8NHhFsRed5" target="_blank" rel="noreferrer" class="about-link-card">
+        <a id="aboutDiscordLink" href="https://discord.gg/8NHhFsRed5" target="_blank" rel="noreferrer" class="about-link-card">
           <span>DISCORD //</span>
           <strong>discord.gg/8NHhFsRed5</strong>
         </a>
@@ -275,14 +275,13 @@
           <select id="statsSort">
             <option value="messages">Wiadomości</option>
             <option value="gambleAllWins">Wygrane gamble all</option>
-            <option value="gambleAllLosses">Przegrane gamble all</option>
-          </select>
+            <option value="gambleAllLosses">Przegrane gamble all</option><option value="name">Użytkownik</option><option value="followedAt">Follow</option><option value="subMonths">Sub</option><option value="timeouts">T/O</option><option value="commands">Komendy</option>
+          </select><button id="statsDirection" type="button" aria-label="Zmień kierunek sortowania">↓</button>
         </label>
       </div>
       <div class="stats-table" id="statsViewerTable">
         <div class="stats-table-head">
-          <span>UŻYTKOWNIK</span><span>WIADOMOŚCI</span><span>DŁUGOŚĆ FOLLOWA</span>
-          <span>WYGRANE ALL</span><span>PRZEGRANE ALL</span><span>WIN RATE</span>
+          <span>UŻYTKOWNIK</span><span>WIADOMOŚCI</span><span>FOLLOW</span><span>SUB</span><span>W/L ALL</span><span>T/O</span><span>KOMENDY</span>
         </div>
         <div id="statsViewerRows">
           <div class="stats-empty">Wczytywanie statystyk Y.U.R.A.…</div>
@@ -314,7 +313,7 @@
         </div>
         <div class="pokemon-tools-right">
           <div class="pokemon-count-chip" id="pokemonDexSummary" aria-label="Odkryte gatunki">
-            <span>GATUNKI</span><strong id="pokemonSpeciesCount">—</strong>
+            <strong id="pokemonSpeciesCount">—</strong>
           </div>
           <div class="pokemon-count-chip" id="pokemonMarketSummary" aria-label="Zakończone transakcje" hidden>
             <span>TRANSAKCJE</span><strong id="pokemonMarketCount">—</strong>
@@ -330,7 +329,7 @@
       </div>
 
       <section class="pokemon-panel" id="pokemonDexPanel" role="tabpanel" aria-labelledby="pokemonDexTab">
-        <h2 class="pokemon-sr-only">Odkryte Pokémony</h2>
+        <h2 class="pokemon-sr-only">Odkryte Pokémony</h2><div class="pokemon-generation-filters" id="pokemonGenerationFilters" aria-label="Filtr generacji"></div>
         <span class="pokemon-sr-only" id="pokemonDexCount" role="status">—</span>
         <div class="pokemon-dex-grid" id="pokemonDexGrid" aria-live="polite">
           <p class="pokemon-empty">Ładowanie Pokédexu…</p>
@@ -488,11 +487,11 @@
   </footer>
 
   <!-- Core site logic: independent from analytics/counter -->
-  <script src="app.js?v=network228"></script>
-  <script src="yura-ranking-tabs.js?v=120"></script>
-  <script src="gains-views.js?v=6"></script>
-  <script src="statistics.js?v=6"></script>
-  <script src="pokemon-collection.js?v=17"></script>
+  <script src="app.js?v=network229"></script>
+  <script src="yura-ranking-tabs.js?v=121"></script>
+  <script src="gains-views.js?v=7"></script>
+  <script src="statistics.js?v=7"></script>
+  <script src="pokemon-collection.js?v=18"></script>
   <script src="route-navigation.js?v=2"></script>
   <!-- Safeguard for cached older ranking scripts: repair the actual DOM location. -->
   <script>

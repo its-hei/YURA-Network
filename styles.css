@@ -1614,7 +1614,7 @@ footer{
 }
 
 .podium.candidate-mode::before{
-  content:"NEXT VIP";
+  content:none;display:none!important;
   position:absolute;
   z-index:5;
   left:-54px;
@@ -5236,3 +5236,8 @@ body > .shell > .view-panel > .hero > div:first-child,
   border-color:inherit;
   background:inherit;
 }
+
+/* Compact YURA monthly schedule, generation buttons and public viewer stats. */
+.yura-month-details{margin-top:12px}.yura-month-body{padding:16px;overflow-x:auto}.yura-month-nav{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;text-transform:uppercase}.yura-month-nav button,#statsDirection,.pokemon-gen-filter{border:1px solid #35404b;border-radius:6px;background:#171d24;color:#c5cdd7;padding:7px 12px;cursor:pointer;font:inherit}.yura-month-nav button:hover,.pokemon-gen-filter:hover,.pokemon-gen-filter.active{border-color:#e5a159;color:#ffc16d;background:#31271c}.yura-month-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px;min-width:500px}.yura-month-weekday{text-align:center;color:#a6b0bd;font-size:12px;padding:8px;font-weight:700}.yura-month-day{min-height:78px;border:1px solid #303842;background:#151b22;border-radius:6px;padding:7px;min-width:0}.yura-month-day.outside,.yura-month-day.unknown{opacity:.38}.yura-month-day.off{background:#10151b;color:#79838f}.yura-month-day.today{border-color:#e5a159;box-shadow:inset 0 0 0 1px #e5a159}.yura-month-date{display:block;color:#c2cbd5;font-weight:800;font-size:12px}.yura-month-event{margin-top:6px;border-left:3px solid var(--event-color);border-radius:4px;padding:5px 4px;background:color-mix(in srgb,var(--event-color) 20%,#121921);display:flex;flex-direction:column;gap:3px;font-size:11px;overflow:hidden}.yura-month-event strong{color:var(--event-color);overflow:hidden;text-overflow:ellipsis}.yura-month-event span{white-space:nowrap;font-size:10px;color:#e3e7ed}.yura-month-legend{color:#8e9ba8;font-size:11px;margin:12px 0 0}.pokemon-generation-filters{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0 14px}.pokemon-gen-filter{width:34px;height:32px;padding:0;font-size:12px;font-weight:700}.pokemon-gen-filter:first-child{width:43px}.statistics-view .stats-table{overflow-x:auto}.statistics-view .stats-viewer-row,.statistics-view .stats-table-head{grid-template-columns:minmax(145px,1.8fr) repeat(6,minmax(70px,1fr));min-width:660px}.stats-wl{white-space:nowrap}.stats-win{color:#83d8ac}.stats-loss{color:#f18a86}#statsDirection{padding:7px 10px}.about-copy p{white-space:pre-line}
+
+#statisticsView .stats-table{overflow-x:auto}#statisticsView .stats-viewer-row,#statisticsView .stats-table-head{display:grid;grid-template-columns:minmax(145px,1.8fr) repeat(6,minmax(70px,1fr));min-width:660px}#statisticsView .stats-viewer-row span:before{display:none}

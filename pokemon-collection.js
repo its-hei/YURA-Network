@@ -38,9 +38,11 @@
   const fmt = n => nf.format(n);
   const formatPokemonName = raw => String(raw ?? '').trim().replace(/-/g, ' ')
     .replace(/(^|\s)(\p{L})/gu, (_, space, letter) => space + letter.toLocaleUpperCase('pl-PL'));
+  const generationEnds=[151,251,386,493,649,721,809,905,1025];
+  let selectedGeneration=0;
   const generation = id => {
     const n = Number(id);
-    const ends = [151,251,386,493,649,721,809,905,1025];
+    const ends = generationEnds;
     const regions = ['Kanto','Johto','Hoenn','Sinnoh','Unova','Kalos','Alola','Galar / Hisui','Paldea'];
     const roman = ['I','II','III','IV','V','VI','VII','VIII','IX'];
     const idx = ends.findIndex(end => n >= 1 && n <= end);
@@ -354,9 +356,19 @@
     return card;
   };
 
+  const genFilters=root.querySelector('#pokemonGenerationFilters');
+  ['ALL','I','II','III','IV','V','VI','VII','VIII','IX'].forEach((label,index)=>{
+    const button=make('button','pokemon-gen-filter',label);button.type='button';
+    button.setAttribute('aria-pressed',String(index===0));button.classList.toggle('active',index===0);
+    button.addEventListener('click',()=>{selectedGeneration=index;for(const [i,b] of [...genFilters.children].entries()){b.classList.toggle('active',i===index);b.setAttribute('aria-pressed',String(i===index));}renderDex();});
+    genFilters.append(button);
+  });
   function renderDex(more = false) {
     const term = query();
-    const results = species.filter(item => matches(item, term) ||
+    const scoped=species.filter(item=>!selectedGeneration||generation(item.pokemonId).num===selectedGeneration);
+    const total=selectedGeneration?generationEnds[selectedGeneration-1]-(generationEnds[selectedGeneration-2]||0):generationEnds.at(-1);
+    speciesTotal.textContent=fmt(scoped.length)+'/'+fmt(total).replace(/\s/g,'');
+    const results = scoped.filter(item => matches(item, term) ||
       item.trainers.some(person => norm(person.name).includes(term) || norm(person.login).includes(term)));
     if (!more) { shownDex = 0; dexGrid.replaceChildren(); }
     dexCount.textContent = fmt(results.length) + (results.length === 1 ? ' GATUNEK' : ' GATUNKÓW');

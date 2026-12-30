@@ -329,7 +329,7 @@
   }
   function renderMilestone() {
     if (!milestone) return;
-    milestone.hidden = selected === 'level';
+    milestone.hidden = selected !== 'points';
     if (selected === 'level') return;
     const data = lastRanking?.records;
     if (selected === 'gains') {

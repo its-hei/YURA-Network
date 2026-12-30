@@ -1112,11 +1112,27 @@ async function yuraScheduleLoadConfig() {
   if (yuraScheduleConfig.publicScheduleVisible !== false)
     renderYuraLiveSchedule();
   yuraApplyPageTexts();
+  yuraApplyAboutContent();
+}
+function yuraApplyAboutContent() {
+  const texts=yuraScheduleConfig.pageTexts||{};
+  const host=document.querySelector('#aboutView .about-copy');
+  if(host && typeof texts['about.body']==='string'){
+    host.replaceChildren(...texts['about.body'].split(/\n\s*\n/).filter(x=>x.trim()).map(x=>{
+      const p=document.createElement('p');p.textContent=x.trim();return p;
+    }));
+  }
+  for(const [key,selector] of [['about.twitch','#aboutTwitchLink'],['about.discord','#aboutDiscordLink']]){
+    const a=document.querySelector(selector),raw=texts[key];if(!a||typeof raw!=='string')continue;
+    try{const u=new URL(raw);if(!['https:','http:'].includes(u.protocol))continue;
+      a.href=u.href;a.querySelector('strong').textContent=u.href.replace(/^https?:\/\//,'').replace(/\/$/,'');
+    }catch{}
+  }
 }
 
 function yuraApplyPageTexts() {
   const texts = yuraScheduleConfig.pageTexts || {};
-  for (const key of ["about", "schedule", "commands", "leaderboard", "pokemon", "statistics"]) {
+  for (const key of ["leaderboard", "pokemon", "statistics"]) {
     const host = document.getElementById(key + "View");
     if (!host) continue;
     for (const [field, selector] of [["title", ".hero h1"], ["subtitle", ".hero p"]]) {
@@ -1539,7 +1555,7 @@ function renderYuraLiveScheduleClassic() {
   host.innerHTML = `
     <div class="hero"><div><div class="eyebrow">STREAM CALENDAR // 25 DAYS</div><h1>Grafik</h1><p>Najbli\u017Csze 25 dni w uk\u0142adzie tygodniowym. Pierwszy tydzie\u0144 jest otwarty, kolejne rozwijasz z g\u00F3ry w d\u00F3\u0142.</p></div><div class="status-chip">25 DNI</div></div>
     <div class="schedule-calendar-summary"><div class="schedule-calendar-summary-main"><span class="schedule-calendar-summary-dot"></span><strong>Najbli\u017Cszy stream:<span class="schedule-live-next">${yuraScheduleEscape(nextLabel)}</span></strong></div><div class="schedule-calendar-config">${yuraScheduleEscape(updatedLabel)}</div></div>
-    <div class="schedule-calendar-head"><div><span>NAJBLI\u017BSZE 25 DNI //</span><strong>${yuraScheduleFormatLongDate(days[0].dayUtc)} \u2014 ${yuraScheduleFormatLongDate(days[days.length - 1].dayUtc)}</strong></div><div class="schedule-calendar-hint">4 TYGODNIE \u2022 1 OTWARTY + 3 ZWIJANE</div></div>
+    <div class="schedule-calendar-head"><div><span>NAJBLI\u017BSZE 25 DNI //</span><strong>${yuraScheduleFormatLongDate(days[0].dayUtc)} \u2014 ${yuraScheduleFormatLongDate(days[Math.min(4,days.length - 1)].dayUtc)}</strong></div><div class="schedule-calendar-hint">4 TYGODNIE \u2022 1 OTWARTY + 3 ZWIJANE</div></div>
     <div class="schedule-calendar-weeks">${weeks.map((weekDays, index) => yuraScheduleClassicWeekHtml(weekDays, now, index)).join("")}</div>
     <div class="schedule-calendar-range">Pierwszy tydzie\u0144 jest <strong>zawsze otwarty</strong>. Dni OFF nie u\u017Cywaj\u0105 artu.</div>`;
   yuraScheduleApplyClassicArts(host);
@@ -1560,6 +1576,8 @@ function yuraScheduleApplyModernArts(host) {
 }
 
 function yuraScheduleCategoryColor(category) {
+  const override=Object.entries(yuraScheduleConfig.categoryColors||{}).find(([k])=>k.toUpperCase()===String(category||'').trim().toUpperCase())?.[1];
+  if(typeof override==='string' && /^#[0-9a-f]{6}$/i.test(override))return override;
   const key = String(category || "").trim().toUpperCase();
   if (key.includes("FFXIV") || key.includes("FINAL FANTASY")) return "#4f9cff";
   if (key.includes("TIBIA")) return "#f28c18";
@@ -1601,6 +1619,29 @@ function yuraScheduleModernWeekHtml(weekDays, now, weekIndex) {
   return `<details class="schedule-calendar-week${weekIndex === 0 ? " featured" : ""}"${weekIndex === 0 ? " open" : ""}><summary><div class="schedule-calendar-week-title"><span>${label} · ${String(weekIndex * 5 + 1).padStart(2, "0")}–${String(weekIndex * 5 + weekDays.length).padStart(2, "0")}</span><strong>${yuraScheduleFormatLongDate(start.dayUtc)} — ${yuraScheduleFormatLongDate(end.dayUtc)}</strong><em>${onCount} ${unit}${offCount ? ` · ${offCount} wolne` : ""}</em></div><span class="schedule-calendar-week-toggle">${weekIndex === 0 ? "Zwiń" : "Rozwiń"}</span></summary><div class="schedule-calendar-week-body"><div class="schedule-calendar-grid">${weekDays.map(day => yuraScheduleModernCardHtml(day, now)).join("")}</div></div></details>`;
 }
 
+let yuraCalendarMonth=null;
+function yuraCalendarMonthHtml(now) {
+  const current=new Date(Date.UTC(now.year,now.month-1,1));
+  const month=yuraCalendarMonth||current;
+  const first=Date.UTC(month.getUTCFullYear(),month.getUTCMonth(),1);
+  const last=Date.UTC(month.getUTCFullYear(),month.getUTCMonth()+1,0);
+  const start=first-((new Date(first).getUTCDay()+6)%7)*YURA_SCHEDULE_DAY_MS;
+  const end=last+(6-(new Date(last).getUTCDay()+6)%7)*YURA_SCHEDULE_DAY_MS;
+  const today=Date.UTC(now.year,now.month-1,now.day);
+  const horizon=today+365*YURA_SCHEDULE_DAY_MS;
+  const cells=[];
+  for(let utc=start;utc<=end;utc+=YURA_SCHEDULE_DAY_MS){
+    const d=new Date(utc),idx=(d.getUTCDay()+6)%7,key=yuraScheduleDateKey(utc);
+    const inMonth=utc>=first&&utc<=last;
+    const known=inMonth && (Boolean(yuraScheduleConfig.overrides?.[key])||utc>=today&&utc<=horizon);
+    const day=known?yuraScheduleResolveDay(utc,idx,yuraScheduleShiftForMonday(utc-idx*YURA_SCHEDULE_DAY_MS)):null;
+    const classes=['yura-month-day',!inMonth?'outside':!known?'unknown':day.enabled?'stream':'off',key===now.dateKey?'today':''].join(' ');
+    const event=day?.enabled?'<div class="yura-month-event" style="--event-color:'+yuraScheduleCategoryColor(day.category)+'"><strong>'+yuraScheduleEscape(day.category)+'</strong><span>'+yuraScheduleEscape(yuraScheduleFormatMinutes(day.start))+'–'+(day.end==null?'?':yuraScheduleEscape(yuraScheduleFormatMinutes(day.end)))+'</span></div>':day&&!day.enabled?'<small>Wolne</small>':'';
+    cells.push('<div class="'+classes+'"><span class="yura-month-date">'+d.getUTCDate()+'</span>'+event+'</div>');
+  }
+  const label=new Intl.DateTimeFormat('pl-PL',{month:'long',year:'numeric',timeZone:'UTC'}).format(month);
+  return '<div class="yura-month-nav"><button type="button" data-month-step="-1" aria-label="Poprzedni miesiąc">‹</button><strong>'+label+'</strong><button type="button" data-month-step="1" aria-label="Następny miesiąc">›</button></div><div class="yura-month-grid">'+['PN','WT','ŚR','CZW','PT','SOB','ND'].map(x=>'<div class="yura-month-weekday">'+x+'</div>').join('')+cells.join('')+'</div><p class="yura-month-legend">Planowane transmisje · dni wolne · puste dni bez dostępnego grafiku</p>';
+}
 function renderYuraLiveScheduleModern() {
   const host = document.getElementById("scheduleView");
   if (!host) return;
@@ -1608,20 +1649,32 @@ function renderYuraLiveScheduleModern() {
   const days = yuraScheduleBuildDays(now);
   const next = yuraScheduleNextDay(days, now);
   const nextLabel = next ? `${next.offset === 0 ? "DZIŚ" : YURA_SCHEDULE_DAY_NAMES[next.dayIndex]} · ${next.label} · ${next.category}` : "Brak zaplanowanych transmisji";
-  const weeks = Array.from({ length: 5 }, (_, index) => days.slice(index * 5, index * 5 + 5));
+  const monthOpen=host.querySelector("#yuraMonthDetails")?.open===true;
   const expanded = new Set(Array.from(host.querySelectorAll(".schedule-calendar-week[open]")).map(el => el.dataset.block).filter(Boolean));
   const hadBlocks = host.querySelector(".schedule-calendar-week") !== null;
   host.innerHTML = `
     <section class="schedule-showcase">
       <div class="hero"><div><div class="eyebrow">Y.U.R.A. NETWORK / GRAFIK</div><h1>Grafik</h1><p>Sprawdź, kiedy widzimy się na streamie.</p></div></div>
       <div class="schedule-calendar-summary"><div class="schedule-calendar-summary-main"><span class="schedule-calendar-summary-dot" aria-hidden="true"></span><div class="schedule-next-copy"><span class="schedule-next-label">NAJBLIŻSZY STREAM</span><strong class="schedule-live-next">${yuraScheduleEscape(nextLabel)}</strong></div></div><span class="schedule-summary-tz">CZAS POLSKI</span></div>
-      <div class="schedule-calendar-head"><div><span>PLAN TRANSMISJI</span><strong>${yuraScheduleFormatLongDate(days[0].dayUtc)} — ${yuraScheduleFormatLongDate(days[days.length - 1].dayUtc)}</strong></div><span class="schedule-calendar-hint">25 DNI</span></div>
-      <div class="schedule-calendar-weeks">${weeks.map((weekDays, index) => yuraScheduleModernWeekHtml(weekDays, now, index)).join("")}</div>
+      <div class="schedule-calendar-head"><div><span>PLAN TRANSMISJI</span><strong>${yuraScheduleFormatLongDate(days[0].dayUtc)} — ${yuraScheduleFormatLongDate(days[Math.min(4,days.length - 1)].dayUtc)}</strong></div><span class="schedule-calendar-hint">5 DNI + KALENDARZ</span></div>
+      <div class="schedule-calendar-weeks">${yuraScheduleModernWeekHtml(days.slice(0,5),now,0)}</div>
+      <details id="yuraMonthDetails" class="schedule-calendar-week yura-month-details"${monthOpen?' open':''}><summary><div class="schedule-calendar-week-title"><span>KALENDARZ MIESIĘCZNY</span><strong>Pełny grafik</strong></div><span class="schedule-calendar-week-toggle">Rozwiń</span></summary><div id="yuraMonthBody" class="yura-month-body">${yuraCalendarMonthHtml(now)}</div></details>
     </section>`;
   yuraScheduleApplyModernArts(host);
-  host.querySelectorAll(".schedule-calendar-week").forEach((block, index) => {
+  const monthPanel=host.querySelector('#yuraMonthDetails');
+  const monthBody=host.querySelector('#yuraMonthBody');
+  monthBody.addEventListener('click',e=>{
+    const button=e.target.closest('[data-month-step]');if(!button)return;
+    const m=yuraCalendarMonth||new Date(Date.UTC(now.year,now.month-1,1));
+    yuraCalendarMonth=new Date(Date.UTC(m.getUTCFullYear(),m.getUTCMonth()+Number(button.dataset.monthStep),1));
+    monthBody.innerHTML=yuraCalendarMonthHtml(now);
+  });
+  const label=monthPanel.querySelector('.schedule-calendar-week-toggle');
+  const update=()=>label.textContent=monthPanel.open?'Zwiń':'Rozwiń';
+  monthPanel.addEventListener('toggle',update);update();
+  host.querySelectorAll(".schedule-calendar-weeks > .schedule-calendar-week").forEach((block, index) => {
     block.dataset.block = String(index);
-    if (hadBlocks) block.open = expanded.has(String(index));
+    if (hadBlocks && index===0) block.open = expanded.has(String(index));
     const label = block.querySelector(".schedule-calendar-week-toggle");
     const refreshLabel = () => { if (label) label.textContent = block.open ? "Zwiń" : "Rozwiń"; };
     block.addEventListener("toggle", refreshLabel);
@@ -2182,7 +2235,7 @@ function yuraStreamMapDefaults() {
     levelEarn:"Za czat, pierwsza wiadomosc na streamie, suby i inne zrodla EXP.",
     levelUse:"Buduje poziom widza, ranking leveli i przyszle odblokowania.",
     levelRewards:"Nagrody i odblokowania zalezne od levela beda rozwijane wraz z systemem.",
-    footer:"Nie wiesz, ktorego systemu dotyczy dana nagroda? Zapytaj na czacie albo sprawdz komendy Y.U.R.A."
+    footer:"GAINS to EXP zdobyty w danym miesiącu. LEVELS pokazuje poziom, a POINTS saldo Y.U.R.A. Points. Punkty Twitch, punkty Y.U.R.A. i EXP nie są tą samą walutą."
   };
 }
 
@@ -2231,7 +2284,7 @@ function yuraStreamMapMarkup(data) {
       <article class="about-main-card yura-stream-map-guide">
         <div class="yura-stream-map-heading">
           <strong>Jak to działa?</strong>
-          <p>Trzy osobne systemy — każdy służy do czegoś innego.</p>
+          <p>${yuraLevelsEsc(yuraScheduleConfig.pageTexts?.['map.intro']||'Trzy osobne systemy — każdy służy do czegoś innego.')}</p>
         </div>
 
         <div class="yura-stream-map-items">
@@ -2241,9 +2294,7 @@ function yuraStreamMapMarkup(data) {
         </div>
 
         <p class="yura-stream-map-note">
-          <strong>GAINS</strong> to EXP zdobyty w danym miesiącu.
-          <strong>LEVELS</strong> pokazuje poziom, a <strong>POINTS</strong> saldo Y.U.R.A. Points.
-          Punkty Twitch, punkty Y.U.R.A. i EXP nie są tą samą walutą.
+          ${yuraLevelsEsc(yuraScheduleConfig.pageTexts?.['map.footer']||yuraStreamMapDefaults().footer)}
         </p>
       </article>
 
