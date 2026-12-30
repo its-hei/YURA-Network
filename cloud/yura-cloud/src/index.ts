@@ -2610,6 +2610,7 @@ function addOfflineTail(pending: PendingPresenceState, now: Date) {
 }
 
 async function flushPendingPresence(env: Env, pending: PendingPresenceState, flushAt: string) {
+  const analyticsWatch:{login:string,seconds:number}[]=[];
   let totalAward = 0;
   let totalWatch = 0;
   const rates = await loadPointsRates(env);
@@ -2719,8 +2720,16 @@ async function flushPendingPresence(env: Env, pending: PendingPresenceState, flu
           .bind(award, flushAt, login)] : [])
       ]);
     }
+    if(!isAccrualBroadcaster && !knownBotLogin(login)) analyticsWatch.push({login,seconds});
   }
 
+  if(analyticsWatch.length){
+    try{
+      await env.DB.prepare(`INSERT INTO viewer_analytics_daily_watch(day,login,seconds)
+        SELECT ?1,json_extract(value,'$.login'),json_extract(value,'$.seconds') FROM json_each(?2) WHERE TRUE
+        ON CONFLICT(day,login) DO UPDATE SET seconds=seconds+excluded.seconds`).bind(flushAt.slice(0,10),JSON.stringify(analyticsWatch)).run();
+    }catch(e){console.warn("Viewer analytics watch history unavailable",safeRuntimeError(e));}
+  }
   pending.users = {};
   await env.DB.batch([
     env.DB.prepare("INSERT INTO meta(key,value) VALUES('presence_pending_json',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
@@ -2792,6 +2801,24 @@ async function samplePresence(env: Env, flushAccounts: boolean) {
   if (streamState.login && env.TWITCH_BROADCASTER_ID &&
       !viewers.some(v=>String(v.user_id)===env.TWITCH_BROADCASTER_ID))
     viewers.push({user_id:env.TWITCH_BROADCASTER_ID,user_login:streamState.login,user_name:streamState.displayName||streamState.login});
+  // Record actual chat-presence samples independently of accrual qualification.
+  // Never extrapolate past or missed samples. First/last sample and gaps mark coverage.
+  if(streamState.startedAt && !data?.pagination?.cursor) {
+    try {
+      const key=new Date(streamState.startedAt).toISOString();
+      const names=[...new Set(viewers.filter(v=>String(v.user_id)!==env.TWITCH_BROADCASTER_ID && String(v.user_id)!==env.TWITCH_BOT_USER_ID)
+        .map(v=>norm(String(v.user_login||''))).filter(x=>x&&!knownBotLogin(x)))];
+      await env.DB.batch([
+        env.DB.prepare(`INSERT INTO viewer_analytics_streams(started_at_utc,first_sample_utc,last_sample_utc,max_gap_seconds)
+          VALUES(?1,?2,?2,0) ON CONFLICT(started_at_utc) DO UPDATE SET
+          max_gap_seconds=MAX(max_gap_seconds,CAST((julianday(excluded.last_sample_utc)-julianday(last_sample_utc))*86400 AS INTEGER)),
+          last_sample_utc=MAX(last_sample_utc,excluded.last_sample_utc)`).bind(key,nowText),
+        env.DB.prepare(`INSERT INTO viewer_analytics_attendance(started_at_utc,login,last_seen_utc)
+          SELECT ?1,value,?2 FROM json_each(?3) WHERE TRUE
+          ON CONFLICT(started_at_utc,login) DO UPDATE SET last_seen_utc=excluded.last_seen_utc`).bind(key,nowText,JSON.stringify(names))
+      ]);
+    }catch(e){console.warn("Viewer analytics sampling unavailable",safeRuntimeError(e));}
+  }
   let presentCount = 0;
   const qualificationRows=await qualificationBatch(env,viewers.map(v=>({login:norm(v.user_login??""),userId:String(v.user_id??"")})));
 
@@ -3389,7 +3416,7 @@ async function readSharedSnapshot(env:Env,key:string,load:()=>Promise<Response>)
     let prior:Snapshot|null=null;
     try{const raw=await getMetaValue(env,metaKey);if(raw)prior=JSON.parse(raw);}catch{}
     if(prior && (key==="ranking"||key==="public_stats")) {
-      try {const v=JSON.parse(prior.body);if(key==="ranking"?(v?.schemaVersion!==5||!Array.isArray(v?.gainsVip?.history)):v?.schemaVersion!==2)prior=null;}catch{prior=null;}
+      try {const v=JSON.parse(prior.body);if(key==="ranking"?(v?.schemaVersion!==5||!Array.isArray(v?.gainsVip?.history)||v?.viewerTopMonths!==true):v?.schemaVersion!==2)prior=null;}catch{prior=null;}
     }
     const response=(x:Snapshot)=>new Response(x.body,{headers:{"content-type":"application/json; charset=utf-8","access-control-allow-origin":"*","cache-control":"no-store"}});
     const live=(await getMetaValue(env,"stream_live"))==="1";
@@ -3407,7 +3434,7 @@ async function readSharedSnapshot(env:Env,key:string,load:()=>Promise<Response>)
       const raw=await getMetaValue(env,metaKey);
       if(raw){
         const latest:Snapshot=JSON.parse(raw);
-        if(latest.month===month&&latest.live===live&&now-latest.at<ttl&&(key!=="ranking"||(JSON.parse(latest.body)?.schemaVersion===5&&Array.isArray(JSON.parse(latest.body)?.gainsVip?.history)))&&(key!=="public_stats"||JSON.parse(latest.body)?.schemaVersion===2))return response(latest);
+        if(latest.month===month&&latest.live===live&&now-latest.at<ttl&&(key!=="ranking"||(JSON.parse(latest.body)?.schemaVersion===5&&Array.isArray(JSON.parse(latest.body)?.gainsVip?.history)&&JSON.parse(latest.body)?.viewerTopMonths===true))&&(key!=="public_stats"||JSON.parse(latest.body)?.schemaVersion===2))return response(latest);
       }
       const result=await load();
       if(!result.ok)return result;
@@ -3728,6 +3755,80 @@ async function apiPointHistoryStats(req:Request,env:Env) {
 }
 /* Public stats are opt-in via participation threshold, not authentication.
    Count-only data: no messages text, OAuth or private follower IDs. */
+// Operator-only analytics. No per-click reads: one snapshot contains the table and
+// 90 days of actual observations. Attendance is based on completed, covered broadcasts.
+async function apiViewerAnalytics(req:Request,env:Env):Promise<Response>{
+  if(!await requireBroadcasterToken(req,env)) return json({error:"unauthorized"},401);
+  const started=await getMetaValue(env,"viewer_analytics_started_at");
+  const chatStarted=await getMetaValue(env,"stats_started_at_utc");
+  const extraStarted=await getMetaValue(env,"stats_extra_started_at_utc");
+  const timeoutReady=(await getMetaValue(env,"stats_timeout_status"))==="enabled";
+  const followerSnapshot=await getMetaValue(env,"community_followers_snapshot_json");
+  const subsSnapshot=await getMetaValue(env,"community_subscribers_snapshot_json");
+  const followers=new Map<string,string>();
+  const subs=new Set<string>();
+  try{for(const r of JSON.parse(followerSnapshot||"[]")){if(r.followed_at){followers.set("login:"+norm(String(r.login||"")),String(r.followed_at));if(r.user_id)followers.set("id:"+r.user_id,String(r.followed_at));}}}catch{}
+  try{for(const r of JSON.parse(subsSnapshot||"[]")){subs.add("login:"+norm(String(r.login||"")));if(r.user_id)subs.add("id:"+r.user_id);}}catch{}
+  const cutoff=new Date(Date.now()-90*86400000).toISOString().slice(0,10);
+  const [accounts,streams,visits,daily]=await Promise.all([
+    env.DB.prepare(`WITH counts AS (
+      SELECT login,SUM(messages) messages FROM (
+        SELECT login,COUNT(*) messages FROM stats_chat_messages GROUP BY login UNION ALL
+        SELECT login,messages FROM stats_chat_baseline
+      ) GROUP BY login
+    ), identities AS (
+      SELECT login FROM accounts UNION SELECT login FROM counts UNION SELECT login FROM stats_viewer_sub_months
+      UNION SELECT login FROM stats_viewer_timeouts
+    ), chat AS (SELECT login,MAX(display_name) name,MAX(twitch_user_id) uid FROM stats_chat_messages GROUP BY login)
+    SELECT i.login,COALESCE(NULLIF(a.display_name,''),chat.name,i.login) AS name,
+      COALESCE(NULLIF(a.twitch_user_id,''),chat.uid,'') AS uid,
+      a.exp,a.watch_seconds+a.watch_seed_seconds AS watch_seconds,COALESCE(c.messages,0) messages,
+      sub.months AS sub_months,(SELECT COUNT(*) FROM stats_viewer_timeouts t WHERE t.login=i.login) timeouts
+    FROM identities i LEFT JOIN accounts a ON a.login=i.login LEFT JOIN counts c ON c.login=i.login
+    LEFT JOIN chat ON chat.login=i.login LEFT JOIN stats_viewer_sub_months sub ON sub.login=i.login
+    WHERE i.login<>'' ORDER BY i.login`).all<any>(),
+    env.DB.prepare(`SELECT a.started_at_utc start,a.ended_at_utc end,
+      CASE WHEN s.started_at_utc IS NOT NULL AND
+        (julianday(s.first_sample_utc)-julianday(a.started_at_utc))*86400<=180 AND
+        (julianday(a.ended_at_utc)-julianday(s.last_sample_utc))*86400 BETWEEN -60 AND 180
+        AND s.max_gap_seconds<=180 THEN 1 ELSE 0 END covered
+      FROM accrual_streams a LEFT JOIN viewer_analytics_streams s ON s.started_at_utc=a.started_at_utc
+      WHERE a.ended_at_utc IS NOT NULL AND a.started_at_utc>=?1 ORDER BY a.started_at_utc`).bind(started||nowIso()).all<any>(),
+    env.DB.prepare(`SELECT started_at_utc start,login,last_seen_utc seen FROM viewer_analytics_attendance
+      UNION ALL SELECT a.started_at_utc,c.login,MAX(c.sent_at_utc)
+      FROM accrual_streams a JOIN stats_chat_messages c ON c.sent_at_utc>=a.started_at_utc AND c.sent_at_utc<=a.ended_at_utc
+      WHERE a.started_at_utc>=?1 GROUP BY a.started_at_utc,c.login`).bind(started||nowIso()).all<any>(),
+    env.DB.prepare(`SELECT login,substr(sent_at_utc,1,10) day,'messages' metric,COUNT(*) value FROM stats_chat_messages WHERE sent_at_utc>=?1 GROUP BY login,day
+      UNION ALL SELECT login,substr(recorded_at_utc,1,10),'timeouts',COUNT(*) FROM stats_viewer_timeouts WHERE recorded_at_utc>=?1 GROUP BY login,substr(recorded_at_utc,1,10)
+      UNION ALL SELECT login,day,'watchtime',seconds FROM viewer_analytics_daily_watch WHERE day>=?1`).bind(cutoff).all<any>()
+  ]);
+  const completed=streams.results||[];
+  const byLogin=new Map<string,Map<string,string>>();
+  for(const v of visits.results||[]){
+    const login=norm(String(v.login));let map=byLogin.get(login);if(!map){map=new Map();byLogin.set(login,map);}
+    if(!map.has(v.start)||map.get(v.start)!<v.seen)map.set(v.start,v.seen);
+  }
+  const rows=(accounts.results||[]).filter(r=>!knownBotLogin(String(r.login))&&String(r.uid)!==env.TWITCH_BROADCASTER_ID&&String(r.uid)!==env.TWITCH_BOT_USER_ID).map(r=>{
+    const login=norm(String(r.login)),id="id:"+String(r.uid||"");
+    const followed=followers.get(id)||followers.get("login:"+login)||null;
+    const validFollow=followed&&Number.isFinite(Date.parse(followed))?new Date(followed).toISOString():null;
+    const eligible=validFollow?completed.filter(s=>String(s.end)>=validFollow):[];
+    const observed=eligible.filter(s=>s.covered===1);
+    const present=byLogin.get(login);
+    const attended=observed.filter(s=>{const seen=present?.get(s.start);return seen&&seen>=validFollow!;}).length;
+    const accurate=!!validFollow&&!!started&&validFollow>=started&&eligible.length>0&&observed.length===eligible.length;
+    return {login,name:String(r.name||login),exp:r.exp==null?null:Math.max(0,Number(r.exp)),watchSeconds:r.watch_seconds==null?null:Math.max(0,Number(r.watch_seconds)),
+      messages:Number(r.messages),subMonths:r.sub_months==null?null:Number(r.sub_months),activeSub:subsSnapshot?subs.has(id)||subs.has("login:"+login):null,
+      followedAt:validFollow,timeouts:timeoutReady||Number(r.timeouts)>0?Number(r.timeouts):null,
+      attendance:accurate?100*attended/eligible.length:null,attended,observedStreams:observed.length,
+      eligibleStreams:eligible.length};
+  });
+  const allowed=new Set(rows.map(r=>r.login));
+  return json({ok:true,updatedAt:nowIso(),startedAt:started||null,chatStartedAt:chatStarted||null,extraStartedAt:timeoutReady?(extraStarted||null):null,
+    recordedStreams:completed.length,coveredStreams:completed.filter(s=>s.covered===1).length,
+    rows,daily:(daily.results||[]).filter(r=>allowed.has(norm(String(r.login))))});
+}
+
 async function apiYuraPublicStats(env:Env):Promise<Response> {
   const minimum=10;
   const rows=await env.DB.prepare(`
@@ -4038,6 +4139,14 @@ async function apiYuraRanking(env:Env):Promise<Response> {
     WHERE a.login<>'' AND (a.twitch_user_id IS NULL OR
       (a.twitch_user_id<>?2 AND a.twitch_user_id<>?3))`)
     .bind(month,String(env.TWITCH_BROADCASTER_ID||''),String(env.TWITCH_BOT_USER_ID||'')).all<any>();
+  const bestMonths=await env.DB.prepare(`WITH monthly AS (
+      SELECT m.login,m.month_key,MAX(0,CASE WHEN m.month_key=?1 THEN a.exp ELSE m.end_exp END-m.base_exp) AS gain
+      FROM vip_monthly_levels m JOIN accounts a ON a.login=m.login
+      WHERE m.month_key=?1 OR m.end_exp IS NOT NULL
+    ), ranked AS (
+      SELECT *,ROW_NUMBER() OVER(PARTITION BY login ORDER BY gain DESC,month_key ASC) AS rn FROM monthly
+    ) SELECT login,month_key,gain FROM ranked WHERE rn=1`).bind(month).all<{login:string,month_key:string,gain:number}>();
+  const bestByLogin=new Map((bestMonths.results||[]).map(x=>[x.login,x]));
   const entries=(rows.results||[]).filter((r:any)=>!knownBotLogin(String(r.login||''))).map((r:any)=>{
     const login=norm(String(r.login||''));
     const uid=String(r.twitch_user_id||'');
@@ -4053,7 +4162,8 @@ async function apiYuraRanking(env:Env):Promise<Response> {
     return {login:String(r.login),name:String(r.display_name||r.login),
       points:Math.max(0,Number(r.points||0)),level,gains:Math.max(0,level-baseLevel),
       monthlyExp:Math.max(0,exp-base),baseExp:base,
-      startingLevel:baseLevel,exp,
+      startingLevel:baseLevel,exp,hasMonthlyBaseline:r.base_exp!=null,
+      topMonth:bestByLogin.get(login)?.month_key??null,topMonthExp:bestByLogin.get(login)?.gain??null,
       avatarMode:r.avatar_mode==='pokemon'?'pokemon':'twitch',
       pokemonId:r.avatar_mode==='pokemon'?Number(r.pokemon_id):null,
       isPermanentVip:permanent,
@@ -4096,7 +4206,7 @@ async function apiYuraRanking(env:Env):Promise<Response> {
     permanentVipWinners:Math.max(0,Number(vipWinners?.total)||0)
   };
   const vipHistory=await env.DB.prepare("SELECT login,display_name,record_month,record_exp FROM gains_record_vip_history ORDER BY record_exp DESC,record_month DESC LIMIT 100").all<any>();
-  return json({schemaVersion:5,month,updatedAt:nowIso(),source:'YURA Cloud',records,
+  return json({schemaVersion:5,viewerTopMonths:true,month,updatedAt:nowIso(),source:'YURA Cloud',records,
     twitchRoles:{status:roles.vipStatus==='fresh'&&roles.modStatus==='fresh'?'fresh':'partial',
       vips:{status:roles.vipStatus,syncedAt:roles.vipStatus==='fresh'?roles.syncedAt:null},
       moderators:{status:roles.modStatus,syncedAt:roles.modStatus==='fresh'?roles.syncedAt:null}},
@@ -4508,9 +4618,9 @@ export default {
         // Tiny D1 probe: unlike /api/status this does not scan application tables, but it
         // still detects quota exhaustion / D1 outages so Desktop can switch to local fallback.
         await env.DB.prepare("SELECT 1 AS ok").first();
-        return json({ ok:true, service:"YURA Cloud", version:"3.3.176", mode:"minimal", message:"READY" });
+        return json({ ok:true, service:"YURA Cloud", version:"3.3.177", mode:"minimal", message:"READY" });
       } catch (e:any) {
-        return json({ ok:false, service:"YURA Cloud", version:"3.3.176", mode:"minimal", message:`D1 unavailable: ${String(e?.message ?? e)}` }, 503);
+        return json({ ok:false, service:"YURA Cloud", version:"3.3.177", mode:"minimal", message:`D1 unavailable: ${String(e?.message ?? e)}` }, 503);
       }
     }
     if (url.pathname === "/api/status" && req.method === "GET") return json(await cloudStatus(env));
@@ -4524,6 +4634,7 @@ export default {
     if (url.pathname === "/api/points-reset" && req.method === "POST") return handlePointsReset(req,env);
     if (url.pathname === "/api/leaderboard-revision" && req.method === "GET") return readSharedSnapshot(env,"leaderboard_revision",()=>apiLeaderboardRevision(env));
     if (url.pathname === "/api/leaderboard" && req.method === "GET") return readSharedSnapshot(env,"leaderboard",()=>apiLeaderboard(env));
+    if (url.pathname === "/api/viewer-analytics" && req.method === "GET") return apiViewerAnalytics(req,env);
     if (url.pathname === "/api/points-stats" && req.method === "GET") return apiPointHistoryStats(req,env);
     if (url.pathname === "/api/ranking" && req.method === "GET") return readSharedSnapshot(env,"ranking",()=>apiYuraRanking(env));
     if (url.pathname === "/api/raffle/public" && req.method === "GET") return apiRaffleOverlayState(env);
@@ -4600,7 +4711,7 @@ export default {
       }
       return new Response("ok",{status:202});
     }
-    return json({ service:"YURA Cloud", version:"3.3.176", endpoints:["/health","/api/status","/api/accounts","/api/points-reset","/api/leaderboard-revision","/api/leaderboard","/api/levels-revision","/api/levels","/api/discord-member-check","/api/command-settings","/api/discord-member-leave-settings","/api/oauth-sync","/api/community-watch-settings","/api/cloud-runtime-settings","/api/death-state","/api/dashboard","/eventsub"] });
+    return json({ service:"YURA Cloud", version:"3.3.177", endpoints:["/health","/api/status","/api/accounts","/api/points-reset","/api/leaderboard-revision","/api/leaderboard","/api/levels-revision","/api/levels","/api/discord-member-check","/api/command-settings","/api/discord-member-leave-settings","/api/oauth-sync","/api/community-watch-settings","/api/cloud-runtime-settings","/api/death-state","/api/dashboard","/eventsub"] });
     })();
     } finally { nativeCtx.waitUntil(Promise.allSettled(pending).then(()=>scope.finish())); }
   },
