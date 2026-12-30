@@ -3754,16 +3754,19 @@ async function getChatSummary(env:Env):Promise<ChatSummary|null>{
     const edge=await env.DB.prepare("SELECT rowid AS id,message_id FROM stats_chat_messages ORDER BY rowid DESC LIMIT 1").first<Edge>();
     const high=Number(edge?.id||0),now=Date.now();
     let previous:ChatSummary|null=null;
+    const saved=await getMetaValue(env,"read_snapshot_v1_"+CHAT_SUMMARY_KEY);
+    let prior:ChatSummary|null=null;
     try {
-      const envelope=JSON.parse(await getMetaValue(env,"read_snapshot_v1_"+CHAT_SUMMARY_KEY)||"null");
-      const prior=envelope?JSON.parse(envelope.body):null;
-      if(prior?.schemaVersion===1&&Array.isArray(prior.raw)&&Number.isSafeInteger(prior.cursor)&&
-          prior.cursor>=0&&prior.cursor<=high&&now-prior.rebuiltAt<86400000&&now>=prior.rebuiltAt) {
-        const anchor=prior.cursor===0?null:await env.DB.prepare("SELECT message_id FROM stats_chat_messages WHERE rowid=?1")
-          .bind(prior.cursor).first<{message_id:string}>();
-        if(prior.cursor===0||anchor?.message_id===prior.cursorId)previous=prior;
-      }
-    }catch{/* malformed or unavailable checkpoint: rebuild safely */}
+      const envelope=JSON.parse(saved||"null");
+      prior=envelope?JSON.parse(envelope.body):null;
+    }catch{/* malformed checkpoint: rebuild */}
+    if(prior?.schemaVersion===1&&Array.isArray(prior.raw)&&Number.isSafeInteger(prior.cursor)&&
+        prior.cursor>=0&&prior.cursor<=high&&now-prior.rebuiltAt<86400000&&now>=prior.rebuiltAt) {
+      // A D1 failure must propagate, not trigger an unnecessary full rebuild.
+      const anchor=prior.cursor===0?null:await env.DB.prepare("SELECT message_id FROM stats_chat_messages WHERE rowid=?1")
+        .bind(prior.cursor).first<{message_id:string}>();
+      if(prior.cursor===0||anchor?.message_id===prior.cursorId)previous=prior;
+    }
     const cursor=previous?.cursor||0;
     const merged=new Map<string,ChatSummaryRow>();
     for(const row of previous?.raw||[])merged.set(norm(row.login),{...row});
@@ -4676,12 +4679,13 @@ export default {
     }
     if (url.pathname === "/health") {
       try {
-        // Tiny D1 probe: unlike /api/status this does not scan application tables, but it
-        // still detects quota exhaustion / D1 outages so Desktop can switch to local fallback.
-        await env.DB.prepare("SELECT 1 AS ok").first();
-        return json({ ok:true, service:"YURA Cloud", version:"3.3.178", mode:"minimal", message:"READY" });
+        // Probe one existing indexed meta row. SELECT 1 reads zero physical rows
+        // and can succeed while the account's row read quota blocks real queries.
+        const probe=await env.DB.prepare("SELECT value FROM meta WHERE key='viewer_analytics_started_at'").first<{value:string}>();
+        if(!probe?.value)throw new Error("D1 viewer analytics schema not initialized");
+        return json({ ok:true, service:"YURA Cloud", version:"3.3.179", mode:"minimal", message:"READY" });
       } catch (e:any) {
-        return json({ ok:false, service:"YURA Cloud", version:"3.3.178", mode:"minimal", message:`D1 unavailable: ${String(e?.message ?? e)}` }, 503);
+        return json({ ok:false, service:"YURA Cloud", version:"3.3.179", mode:"minimal", message:`D1 unavailable: ${String(e?.message ?? e)}` }, 503);
       }
     }
     if (url.pathname === "/api/status" && req.method === "GET") return json(await cloudStatus(env));
@@ -4772,7 +4776,7 @@ export default {
       }
       return new Response("ok",{status:202});
     }
-    return json({ service:"YURA Cloud", version:"3.3.178", endpoints:["/health","/api/status","/api/accounts","/api/points-reset","/api/leaderboard-revision","/api/leaderboard","/api/levels-revision","/api/levels","/api/discord-member-check","/api/command-settings","/api/discord-member-leave-settings","/api/oauth-sync","/api/community-watch-settings","/api/cloud-runtime-settings","/api/death-state","/api/dashboard","/eventsub"] });
+    return json({ service:"YURA Cloud", version:"3.3.179", endpoints:["/health","/api/status","/api/accounts","/api/points-reset","/api/leaderboard-revision","/api/leaderboard","/api/levels-revision","/api/levels","/api/discord-member-check","/api/command-settings","/api/discord-member-leave-settings","/api/oauth-sync","/api/community-watch-settings","/api/cloud-runtime-settings","/api/death-state","/api/dashboard","/eventsub"] });
     })();
     } finally { nativeCtx.waitUntil(Promise.allSettled(pending).then(()=>scope.finish())); }
   },

@@ -157,10 +157,10 @@ jobs:
           # Emergency code-only hotfix: the exact previous Cloud revision already
           # deployed successfully, including migration 0029. D1 is quota-blocked.
           # Never skip migration for a new schema/config or another base revision.
-          deployed='ae5ce687b18dacdd375701b6012e6b2b056589fe'
+          deployed='3b208b12f2edc67bea698fdbdfaf951c355f93f3'
           if [[ "$BEFORE" == "$deployed" && "$(git rev-parse HEAD^)" == "$deployed" ]] &&
              git diff --quiet "$deployed" HEAD -- migrations wrangler.toml &&
-             grep -Fq 'version:"3.3.178"' src/index.ts; then
+             grep -Fq 'version:"3.3.179"' src/index.ts; then
             echo 'code_only=true' >> "$GITHUB_OUTPUT"
             echo '::warning::Verified code-only quota hotfix; no migrations or binding changes. D1 remains subject to quota.'
           else
@@ -187,12 +187,12 @@ jobs:
           import json,os,sys,re
           status=sys.argv[1]
           v=json.load(open(sys.argv[2]))
-          assert v.get("version")=="3.3.178", "Unexpected Worker version"
+          assert v.get("version")=="3.3.179", "Unexpected Worker version"
           if status=="200" and v.get("ok") is True:
               print("YURA Cloud HEALTHY:",v["version"])
           elif status=="503" and v.get("ok") is False and re.search(r'daily.*(?:read|write).*limit|(?:row|D1).*quota|quota.*(?:row|D1)|exceeded.*(?:limit|quota)',v.get("message",""),re.I):
               with open(os.environ["GITHUB_OUTPUT"],"a") as out: out.write("quota_blocked=true\n")
-              print("::warning::Worker 3.3.178 deployed; D1 quota still blocked until reset.")
+              print("::warning::Worker 3.3.179 deployed; D1 quota still blocked until reset.")
           else:
               raise SystemExit("Unexpected health response: "+status+" "+str(v.get("message","")))
           PYTHON
