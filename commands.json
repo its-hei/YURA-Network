@@ -413,6 +413,15 @@
     "source": "YURA"
   },
   {
+    "command": "!zakole",
+    "aliases": [],
+    "permission": "Everyone",
+    "usage": "!zakole",
+    "description": "\uD83D\uDCCF @{user} | Zakole: {zakole_cm} cm \u2014 {zakole_comment}.",
+    "category": "OG\u00D3LNE",
+    "source": "YURA"
+  },
+  {
     "command": "!alerts",
     "aliases": [
       "!alert"
