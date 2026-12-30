@@ -28,6 +28,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
       - name: Use Node.js LTS
         uses: actions/setup-node@v4
@@ -131,6 +133,7 @@ jobs:
         run: |
           python3 cloud/yura-cloud/tests/test_resource_guards.py
           python3 cloud/yura-cloud/tests/test_auth_ownership.py
+          python3 cloud/yura-cloud/tests/test_viewer_summary_cache.py
 
       - name: Verify resource telemetry without external calls
         run: node --experimental-strip-types --test cloud/yura-cloud/tests/usage-telemetry.test.mjs
@@ -144,22 +147,63 @@ jobs:
         run: npx wrangler deploy --dry-run
 
       - name: Apply only unapplied migrations to existing D1
+        id: migrate
+        shell: bash
         working-directory: cloud/yura-cloud
-        run: npx wrangler d1 migrations apply yura-cloud --remote
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          # Emergency code-only hotfix: the exact previous Cloud revision already
+          # deployed successfully, including migration 0029. D1 is quota-blocked.
+          # Never skip migration for a new schema/config or another base revision.
+          deployed='ae5ce687b18dacdd375701b6012e6b2b056589fe'
+          if [[ "$BEFORE" == "$deployed" && "$(git rev-parse HEAD^)" == "$deployed" ]] &&
+             git diff --quiet "$deployed" HEAD -- migrations wrangler.toml &&
+             grep -Fq 'version:"3.3.178"' src/index.ts; then
+            echo 'code_only=true' >> "$GITHUB_OUTPUT"
+            echo '::warning::Verified code-only quota hotfix; no migrations or binding changes. D1 remains subject to quota.'
+          else
+            npx wrangler d1 migrations apply yura-cloud --remote
+          fi
 
       - name: Deploy Worker while preserving dashboard variables and secrets
         working-directory: cloud/yura-cloud
         run: npx wrangler deploy --keep-vars
 
       - name: Confirm public Worker health
+        id: health
         shell: bash
+        env:
+          CODE_ONLY_HOTFIX: ${{ steps.migrate.outputs.code_only }}
         run: |
           set -euo pipefail
-          curl --retry 4 --retry-delay 3 --retry-connrefused -fsS \
-            'https://yura-cloud.heiyeshi.workers.dev/health' \
-            | python3 -c 'import json,sys; v=json.load(sys.stdin); assert v.get("ok") is True, "Worker health check did not return ok=true"; print("YURA Cloud HEALTHY:",v.get("version","version unavailable"))'
+          if [[ "$CODE_ONLY_HOTFIX" == 'true' ]]; then
+            # Verify actual Worker revision even while D1 rejects queries. Only
+            # an explicit D1 quota response is accepted as degraded, not healthy.
+            status=$(curl --retry 4 --retry-delay 3 --retry-connrefused -sS -o "$RUNNER_TEMP/yura-health.json" -w '%{http_code}' \
+              'https://yura-cloud.heiyeshi.workers.dev/health')
+            python3 - "$status" "$RUNNER_TEMP/yura-health.json" <<'PYTHON'
+          import json,os,sys,re
+          status=sys.argv[1]
+          v=json.load(open(sys.argv[2]))
+          assert v.get("version")=="3.3.178", "Unexpected Worker version"
+          if status=="200" and v.get("ok") is True:
+              print("YURA Cloud HEALTHY:",v["version"])
+          elif status=="503" and v.get("ok") is False and re.search(r'daily.*(?:read|write).*limit|(?:row|D1).*quota|quota.*(?:row|D1)|exceeded.*(?:limit|quota)',v.get("message",""),re.I):
+              with open(os.environ["GITHUB_OUTPUT"],"a") as out: out.write("quota_blocked=true\n")
+              print("::warning::Worker 3.3.178 deployed; D1 quota still blocked until reset.")
+          else:
+              raise SystemExit("Unexpected health response: "+status+" "+str(v.get("message","")))
+          PYTHON
+          else
+            curl --retry 4 --retry-delay 3 --retry-connrefused -fsS \
+              'https://yura-cloud.heiyeshi.workers.dev/health' \
+              | python3 -c 'import json,sys; v=json.load(sys.stdin); assert v.get("ok") is True, "Worker health check did not return ok=true"; print("YURA Cloud HEALTHY:",v.get("version","version unavailable"))'
+          fi
 
       - name: Diagnose production Twitch chat and accrual (read-only)
+        if: steps.health.outputs.quota_blocked != 'true'
         continue-on-error: true
         shell: bash
         run: |
@@ -167,6 +211,7 @@ jobs:
           curl --max-time 15 -fsS 'https://yura-cloud.heiyeshi.workers.dev/api/status' | python3 -c 'import json,sys; v=json.load(sys.stdin); keys=("ok","stream_live","stream_started_at_utc","last_presence_sample_utc","present_count","last_points_awarded","last_watch_added_seconds","eventsub_chat_status","eventsub_last_check_utc","eventsub_last_chat_utc","presence_last_error","chat_send_last_error_utc","chat_command_last_error_utc"); print("RUNTIME STATUS:",json.dumps({k:v.get(k) for k in keys})); print("ERROR FLAGS:",json.dumps({k:bool(v.get(k)) for k in ("eventsub_last_error","presence_last_error","chat_send_last_error","chat_command_last_error")}))'
 
       - name: Diagnose FC Linkshell role gate status (read-only)
+        if: steps.health.outputs.quota_blocked != 'true'
         continue-on-error: true
         working-directory: cloud/yura-cloud
         shell: bash
@@ -188,6 +233,7 @@ jobs:
           PY
 
       - name: Diagnose production Fashion image delivery (read-only)
+        if: steps.health.outputs.quota_blocked != 'true'
         continue-on-error: true
         working-directory: cloud/yura-cloud
         shell: bash
@@ -217,6 +263,7 @@ jobs:
           PY
 
       - name: Audit viewer qualification (read only)
+        if: steps.health.outputs.quota_blocked != 'true'
         continue-on-error: true
         working-directory: cloud/yura-cloud
         run: |

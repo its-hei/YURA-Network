@@ -3420,7 +3420,8 @@ async function readSharedSnapshot(env:Env,key:string,load:()=>Promise<Response>)
     }
     const response=(x:Snapshot)=>new Response(x.body,{headers:{"content-type":"application/json; charset=utf-8","access-control-allow-origin":"*","cache-control":"no-store"}});
     const live=(await getMetaValue(env,"stream_live"))==="1";
-    const ttl=(key==="public_stats"?(live?2:5):(live?5:60))*60000;
+    const heavy=["public_stats","viewer_analytics_v2","points_stats_v2","chat_summary_v2"].includes(key);
+    const ttl=(heavy?(live?15:60):(live?5:60))*60000;
     if(prior&&prior.month===month&&prior.live===live&&now-prior.at<ttl)return response(prior);
     const claim=await env.DB.prepare(`INSERT INTO meta(key,value) VALUES(?1,?2)
       ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE CAST(meta.value AS INTEGER)<=?3`)
@@ -3739,8 +3740,68 @@ async function syncGainsRecordVip(env:Env):Promise<void> {
   } catch(err:any) { console.warn('GAINS VIP sync pending',String(err?.message||err)); }
   finally {await env.DB.prepare("DELETE FROM meta WHERE key='gains_record_vip_lease' AND value=?1").bind(String(now+120000)).run();}
 }
+// Shared, incremental, count-only summary. Raw message IDs remain in D1 for
+// deduplication / EXP audit; the viewers and public stats never read text or
+// re-scan the whole message table on each request. The rowid watermark is valid
+// for the append-only table; verify its anchor and rebuild daily to handle
+// maintenance/deletions/rowid changes. A D1 lease serializes refreshes.
+type ChatSummaryRow={login:string;messages:number;name:string;uid:string;first_chat:string|null};
+type ChatSummary={schemaVersion:1;cursor:number;cursorId:string;rebuiltAt:number;raw:ChatSummaryRow[];rows:ChatSummaryRow[]};
+const CHAT_SUMMARY_KEY="chat_summary_v2";
+async function getChatSummary(env:Env):Promise<ChatSummary|null>{
+  const response=await readSharedSnapshot(env,CHAT_SUMMARY_KEY,async()=>{
+    type Edge={id:number;message_id:string};
+    const edge=await env.DB.prepare("SELECT rowid AS id,message_id FROM stats_chat_messages ORDER BY rowid DESC LIMIT 1").first<Edge>();
+    const high=Number(edge?.id||0),now=Date.now();
+    let previous:ChatSummary|null=null;
+    try {
+      const envelope=JSON.parse(await getMetaValue(env,"read_snapshot_v1_"+CHAT_SUMMARY_KEY)||"null");
+      const prior=envelope?JSON.parse(envelope.body):null;
+      if(prior?.schemaVersion===1&&Array.isArray(prior.raw)&&Number.isSafeInteger(prior.cursor)&&
+          prior.cursor>=0&&prior.cursor<=high&&now-prior.rebuiltAt<86400000&&now>=prior.rebuiltAt) {
+        const anchor=prior.cursor===0?null:await env.DB.prepare("SELECT message_id FROM stats_chat_messages WHERE rowid=?1")
+          .bind(prior.cursor).first<{message_id:string}>();
+        if(prior.cursor===0||anchor?.message_id===prior.cursorId)previous=prior;
+      }
+    }catch{/* malformed or unavailable checkpoint: rebuild safely */}
+    const cursor=previous?.cursor||0;
+    const merged=new Map<string,ChatSummaryRow>();
+    for(const row of previous?.raw||[])merged.set(norm(row.login),{...row});
+    if(high>cursor){
+      const delta=await env.DB.prepare(`SELECT LOWER(login) login,COUNT(*) messages,MAX(display_name) name,
+        MAX(twitch_user_id) uid,MIN(sent_at_utc) first_chat
+        FROM stats_chat_messages WHERE rowid>?1 AND rowid<=?2 GROUP BY LOWER(login)`).bind(cursor,high).all<ChatSummaryRow>();
+      for(const row of delta.results||[]){
+        const login=norm(row.login);if(!login)continue;
+        const old=merged.get(login);
+        merged.set(login,{login,messages:Number(old?.messages||0)+Number(row.messages||0),
+          name:[old?.name||"",row.name||""].sort().pop()||"",
+          uid:[old?.uid||"",row.uid||""].sort().pop()||"",
+          first_chat:[old?.first_chat,row.first_chat].filter((v):v is string=>!!v).sort()[0]||null});
+      }
+    }
+    const raw=[...merged.values()];
+    // Baselines were imported before per-message logging. Add them exactly once,
+    // separately from the incremental counters (never advance the chat cursor).
+    const base=await env.DB.prepare("SELECT login,messages FROM stats_chat_baseline").all<{login:string;messages:number}>();
+    const totals=new Map(raw.map(row=>[row.login,{...row}]));
+    for(const row of base.results||[]){
+      const login=norm(row.login);if(!login)continue;
+      const item=totals.get(login)||{login,messages:0,name:"",uid:"",first_chat:null};
+      item.messages+=Number(row.messages||0);totals.set(login,item);
+    }
+    const data:ChatSummary={schemaVersion:1,cursor:high,cursorId:edge?.message_id||"",rebuiltAt:previous?.rebuiltAt||now,raw,rows:[...totals.values()]};
+    return json(data);
+  });
+  if(!response.ok)return null;
+  const data=await response.json() as ChatSummary;
+  return data?.schemaVersion===1&&Array.isArray(data.rows)?data:null;
+}
 async function apiPointHistoryStats(req:Request,env:Env) {
   if(!await requireBroadcasterToken(req,env))return json({ok:false,error:'unauthorized'},401);
+  return readSharedSnapshot(env,"points_stats_v2",()=>buildPointHistoryStats(env));
+}
+async function buildPointHistoryStats(env:Env) {
   // Spending and gamble losses are separate. Admin adjustments, refunds and
   // point accrual never count as a purchase. Jackpot entries are not purchases.
   const rows=await env.DB.prepare(`SELECT login,
@@ -3756,9 +3817,14 @@ async function apiPointHistoryStats(req:Request,env:Env) {
 /* Public stats are opt-in via participation threshold, not authentication.
    Count-only data: no messages text, OAuth or private follower IDs. */
 // Operator-only analytics. No per-click reads: one snapshot contains the table and
-// 90 days of actual observations. Attendance is based on completed, covered broadcasts.
+// compact watchtime/timeout observations. No raw chat history or time-range joins.
 async function apiViewerAnalytics(req:Request,env:Env):Promise<Response>{
   if(!await requireBroadcasterToken(req,env)) return json({error:"unauthorized"},401);
+  return readSharedSnapshot(env,"viewer_analytics_v2",()=>buildViewerAnalytics(env));
+}
+async function buildViewerAnalytics(env:Env):Promise<Response>{
+  const summary=await getChatSummary(env);
+  if(!summary)return json({ok:false,error:"chat_summary_refresh_in_progress"},503);
   const started=await getMetaValue(env,"viewer_analytics_started_at");
   const chatStarted=await getMetaValue(env,"stats_started_at_utc");
   const extraStarted=await getMetaValue(env,"stats_extra_started_at_utc");
@@ -3772,21 +3838,20 @@ async function apiViewerAnalytics(req:Request,env:Env):Promise<Response>{
   const cutoff=new Date(Date.now()-90*86400000).toISOString().slice(0,10);
   const [accounts,streams,visits,daily]=await Promise.all([
     env.DB.prepare(`WITH counts AS (
-      SELECT login,SUM(messages) messages FROM (
-        SELECT login,COUNT(*) messages FROM stats_chat_messages GROUP BY login UNION ALL
-        SELECT login,messages FROM stats_chat_baseline
-      ) GROUP BY login
+      SELECT json_extract(value,'$.login') login,json_extract(value,'$.messages') messages,
+        json_extract(value,'$.name') name,json_extract(value,'$.uid') uid
+      FROM json_each(?1)
     ), identities AS (
       SELECT login FROM accounts UNION SELECT login FROM counts UNION SELECT login FROM stats_viewer_sub_months
       UNION SELECT login FROM stats_viewer_timeouts
-    ), chat AS (SELECT login,MAX(display_name) name,MAX(twitch_user_id) uid FROM stats_chat_messages GROUP BY login)
-    SELECT i.login,COALESCE(NULLIF(a.display_name,''),chat.name,i.login) AS name,
-      COALESCE(NULLIF(a.twitch_user_id,''),chat.uid,'') AS uid,
+    )
+    SELECT i.login,COALESCE(NULLIF(a.display_name,''),NULLIF(c.name,''),i.login) AS name,
+      COALESCE(NULLIF(a.twitch_user_id,''),NULLIF(c.uid,''),'') AS uid,
       a.exp,a.watch_seconds+a.watch_seed_seconds AS watch_seconds,COALESCE(c.messages,0) messages,
       sub.months AS sub_months,(SELECT COUNT(*) FROM stats_viewer_timeouts t WHERE t.login=i.login) timeouts
-    FROM identities i LEFT JOIN accounts a ON a.login=i.login LEFT JOIN counts c ON c.login=i.login
-    LEFT JOIN chat ON chat.login=i.login LEFT JOIN stats_viewer_sub_months sub ON sub.login=i.login
-    WHERE i.login<>'' ORDER BY i.login`).all<any>(),
+    FROM identities i LEFT JOIN accounts a ON a.login=i.login LEFT JOIN counts c ON c.login=i.login COLLATE NOCASE
+    LEFT JOIN stats_viewer_sub_months sub ON sub.login=i.login
+    WHERE i.login<>'' ORDER BY i.login`).bind(JSON.stringify(summary.rows)).all<any>(),
     env.DB.prepare(`SELECT a.started_at_utc start,a.ended_at_utc end,
       CASE WHEN s.started_at_utc IS NOT NULL AND
         (julianday(s.first_sample_utc)-julianday(a.started_at_utc))*86400<=180 AND
@@ -3794,12 +3859,10 @@ async function apiViewerAnalytics(req:Request,env:Env):Promise<Response>{
         AND s.max_gap_seconds<=180 THEN 1 ELSE 0 END covered
       FROM accrual_streams a LEFT JOIN viewer_analytics_streams s ON s.started_at_utc=a.started_at_utc
       WHERE a.ended_at_utc IS NOT NULL AND a.started_at_utc>=?1 ORDER BY a.started_at_utc`).bind(started||nowIso()).all<any>(),
-    env.DB.prepare(`SELECT started_at_utc start,login,last_seen_utc seen FROM viewer_analytics_attendance
-      UNION ALL SELECT a.started_at_utc,c.login,MAX(c.sent_at_utc)
-      FROM accrual_streams a JOIN stats_chat_messages c ON c.sent_at_utc>=a.started_at_utc AND c.sent_at_utc<=a.ended_at_utc
-      WHERE a.started_at_utc>=?1 GROUP BY a.started_at_utc,c.login`).bind(started||nowIso()).all<any>(),
-    env.DB.prepare(`SELECT login,substr(sent_at_utc,1,10) day,'messages' metric,COUNT(*) value FROM stats_chat_messages WHERE sent_at_utc>=?1 GROUP BY login,day
-      UNION ALL SELECT login,substr(recorded_at_utc,1,10),'timeouts',COUNT(*) FROM stats_viewer_timeouts WHERE recorded_at_utc>=?1 GROUP BY login,substr(recorded_at_utc,1,10)
+    env.DB.prepare(`SELECT started_at_utc start,login,last_seen_utc seen FROM viewer_analytics_attendance WHERE started_at_utc>=?1`)
+      .bind(started||nowIso()).all<any>(),
+    env.DB.prepare(`SELECT login,substr(recorded_at_utc,1,10) day,'timeouts' metric,COUNT(*) value
+      FROM stats_viewer_timeouts WHERE recorded_at_utc>=?1 GROUP BY login,substr(recorded_at_utc,1,10)
       UNION ALL SELECT login,day,'watchtime',seconds FROM viewer_analytics_daily_watch WHERE day>=?1`).bind(cutoff).all<any>()
   ]);
   const completed=streams.results||[];
@@ -3831,13 +3894,11 @@ async function apiViewerAnalytics(req:Request,env:Env):Promise<Response>{
 
 async function apiYuraPublicStats(env:Env):Promise<Response> {
   const minimum=10;
+  const summary=await getChatSummary(env);
+  if(!summary)return json({ok:false,error:"chat_summary_refresh_in_progress"},503);
   const rows=await env.DB.prepare(`
     WITH counts AS (
-      SELECT login,SUM(messages) messages FROM (
-        SELECT login,COUNT(*) messages FROM stats_chat_messages GROUP BY login
-        UNION ALL
-        SELECT login,messages FROM stats_chat_baseline
-      ) GROUP BY login
+      SELECT json_extract(value,'$.login') login,json_extract(value,'$.messages') messages FROM json_each(?2)
     ), gamble AS (
       SELECT login,
         SUM(CASE WHEN outcome='win' THEN 1 ELSE 0 END) wins,
@@ -3850,12 +3911,12 @@ async function apiYuraPublicStats(env:Env):Promise<Response> {
       COALESCE((SELECT COUNT(*) FROM stats_viewer_timeouts v WHERE v.login=a.login),0) AS timeouts,
       a.watch_seconds+a.watch_seed_seconds AS watch_seconds,
       COALESCE(g.wins,0) AS wins,COALESCE(g.losses,0) AS losses
-    FROM accounts a JOIN counts c ON c.login=a.login
+    FROM accounts a JOIN counts c ON c.login=a.login COLLATE NOCASE
     LEFT JOIN gamble g ON g.login=a.login
     LEFT JOIN stats_viewer_sub_months sub ON sub.login=a.login
     WHERE c.messages>=?1 AND a.login NOT IN (${RANKING_BOT_LOGINS.map(x=>`'${x}'`).join(',')})
     ORDER BY c.messages DESC,a.login COLLATE NOCASE ASC LIMIT 500`)
-    .bind(minimum).all<any>();
+    .bind(minimum,JSON.stringify(summary.rows)).all<any>();
   let followers=new Map<string,string>();
   let totalFollowers:number|null=null;
   try {
@@ -3873,11 +3934,11 @@ async function apiYuraPublicStats(env:Env):Promise<Response> {
     if(countRaw!=='' && Number.isFinite(Number(countRaw)))totalFollowers=Number(countRaw);
   }catch{}
   const totals=await env.DB.prepare(`SELECT
-    (SELECT COUNT(*) FROM stats_chat_messages)+
-      (SELECT COALESCE(SUM(messages),0) FROM stats_chat_baseline) AS messages,
-    (SELECT COUNT(*) FROM stats_gamble_all WHERE outcome='win') AS wins,
-    (SELECT COUNT(*) FROM stats_gamble_all WHERE outcome='loss') AS losses,
-    (SELECT MIN(sent_at_utc) FROM stats_chat_messages) AS first_chat`).first<any>();
+    COALESCE(SUM(CASE WHEN outcome='win' THEN 1 ELSE 0 END),0) wins,
+    COALESCE(SUM(CASE WHEN outcome='loss' THEN 1 ELSE 0 END),0) losses
+    FROM stats_gamble_all`).first<any>();
+  const totalMessages=summary.rows.reduce((sum,row)=>sum+Number(row.messages||0),0);
+  const firstChat=summary.rows.map(row=>row.first_chat).filter((v):v is string=>!!v).sort()[0]||null;
   const started=await getMetaValue(env,'stats_started_at_utc');
   const stream=await getMetaValue(env,'stream_live');
   const timeoutReady=(await getMetaValue(env,'stats_timeout_status'))==='enabled';
@@ -3896,9 +3957,9 @@ async function apiYuraPublicStats(env:Env):Promise<Response> {
     commands:Number(r.commands)||0
   }));
   return json({schemaVersion:2,minMessages:minimum,updatedAt:nowIso(),extraTrackedSince,timeoutStatus:timeoutReady?"enabled":"unavailable",
-    trackedSince:started||totals?.first_chat||null,
+    trackedSince:started||firstChat||null,
     source:'YURA Cloud EventSub / YURA follower sync',
-    channel:{messages:Math.max(0,Number(totals?.messages)||0),eligibleViewers:viewers.length,
+    channel:{messages:Math.max(0,totalMessages),eligibleViewers:viewers.length,
       followers:totalFollowers,gambleAllWins:Math.max(0,Number(totals?.wins)||0),
       gambleAllLosses:Math.max(0,Number(totals?.losses)||0),
       streamLive:stream==='1'?true:stream==='0'?false:null},viewers});
@@ -4618,9 +4679,9 @@ export default {
         // Tiny D1 probe: unlike /api/status this does not scan application tables, but it
         // still detects quota exhaustion / D1 outages so Desktop can switch to local fallback.
         await env.DB.prepare("SELECT 1 AS ok").first();
-        return json({ ok:true, service:"YURA Cloud", version:"3.3.177", mode:"minimal", message:"READY" });
+        return json({ ok:true, service:"YURA Cloud", version:"3.3.178", mode:"minimal", message:"READY" });
       } catch (e:any) {
-        return json({ ok:false, service:"YURA Cloud", version:"3.3.177", mode:"minimal", message:`D1 unavailable: ${String(e?.message ?? e)}` }, 503);
+        return json({ ok:false, service:"YURA Cloud", version:"3.3.178", mode:"minimal", message:`D1 unavailable: ${String(e?.message ?? e)}` }, 503);
       }
     }
     if (url.pathname === "/api/status" && req.method === "GET") return json(await cloudStatus(env));
@@ -4711,7 +4772,7 @@ export default {
       }
       return new Response("ok",{status:202});
     }
-    return json({ service:"YURA Cloud", version:"3.3.177", endpoints:["/health","/api/status","/api/accounts","/api/points-reset","/api/leaderboard-revision","/api/leaderboard","/api/levels-revision","/api/levels","/api/discord-member-check","/api/command-settings","/api/discord-member-leave-settings","/api/oauth-sync","/api/community-watch-settings","/api/cloud-runtime-settings","/api/death-state","/api/dashboard","/eventsub"] });
+    return json({ service:"YURA Cloud", version:"3.3.178", endpoints:["/health","/api/status","/api/accounts","/api/points-reset","/api/leaderboard-revision","/api/leaderboard","/api/levels-revision","/api/levels","/api/discord-member-check","/api/command-settings","/api/discord-member-leave-settings","/api/oauth-sync","/api/community-watch-settings","/api/cloud-runtime-settings","/api/death-state","/api/dashboard","/eventsub"] });
     })();
     } finally { nativeCtx.waitUntil(Promise.allSettled(pending).then(()=>scope.finish())); }
   },

@@ -83,6 +83,8 @@ const routeLabels: Readonly<Record<string,string>> = Object.freeze({
   "/api/levels":"LEVELS SNAPSHOT",
   "/api/levels-revision":"LEVELS REVISION",
   "/api/public-stats":"PUBLIC STATS",
+  "/api/viewer-analytics":"VIEWER ANALYTICS",
+  "/api/points-stats":"POINTS HISTORY STATS",
   "/api/public-rewards":"PUBLIC REWARD RULES",
   "/api/avatars":"AVATAR LOOKUP",
   "/api/points-rates":"POINTS RATES",
