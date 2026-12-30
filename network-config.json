@@ -1,6 +1,6 @@
 {
   "schemaVersion": 4,
-  "updatedAt": "2026-12-29T19:19:00.7471197\u002B01:00",
+  "updatedAt": "2026-12-30T17:40:02.5039669\u002B01:00",
   "timeZone": "Europe/Warsaw",
   "anchorMonday": "2026-09-28",
   "anchorShift": "RANO",
@@ -24,7 +24,12 @@
   "publicScheduleVisible": true,
   "discordScheduleVisible": true,
   "levelsBarStyle": "MODERN",
-  "pageTexts": {},
+  "pageTexts": {
+    "map.intro": "Trzy osobne systemy \u2014 ka\u017Cdy s\u0142u\u017Cy do czego\u015B innego.",
+    "map.footer": "GAINS to EXP zdobyty w danym miesi\u0105cu. LEVELS pokazuje poziom, a POINTS saldo Y.U.R.A. Points. Punkty Twitch, punkty Y.U.R.A. i EXP nie s\u0105 t\u0105 sam\u0105 walut\u0105."
+  },
+  "categoryColors": {},
+  "hiddenPublicCommands": [],
   "streamMap": {
     "title": "Mapa streama",
     "subtitle": "Jak dzia\u0142aj\u0105 punkty, EXP, level i nagrody na kanale.",
@@ -218,11 +223,11 @@
     },
     "2026-12-29": {
       "templateGenerated": false,
-      "enabled": true,
+      "enabled": null,
       "start": "20:40",
       "end": "01:00",
       "openEnded": false,
-      "category": "FFXIV",
+      "category": "",
       "artUrl": "",
       "special": false,
       "note": ""
@@ -230,7 +235,7 @@
     "2026-12-30": {
       "templateGenerated": false,
       "enabled": true,
-      "start": "18:00",
+      "start": "19:00",
       "end": "00:00",
       "openEnded": false,
       "category": "FFXIV",
@@ -4606,6 +4611,17 @@
       "note": ""
     },
     "2028-02-01": {
+      "templateGenerated": true,
+      "enabled": true,
+      "start": "17:30",
+      "end": "19:30",
+      "openEnded": false,
+      "category": "FFXIV",
+      "artUrl": "",
+      "special": false,
+      "note": ""
+    },
+    "2028-02-02": {
       "templateGenerated": true,
       "enabled": true,
       "start": "17:30",
