@@ -422,6 +422,15 @@
     "source": "YURA"
   },
   {
+    "command": "!7tv",
+    "aliases": [],
+    "permission": "Everyone",
+    "usage": "!7tv",
+    "description": "https://7tv.app/users/01GWAZQNWR0006KHZGAGZM55VS",
+    "category": "OG\u00D3LNE",
+    "source": "YURA"
+  },
+  {
     "command": "!alerts",
     "aliases": [
       "!alert"
