@@ -1,6 +1,6 @@
 {
   "schemaVersion": 4,
-  "updatedAt": "2027-01-01T03:44:29.5041362\u002B01:00",
+  "updatedAt": "2027-01-01T03:44:41.6790021\u002B01:00",
   "timeZone": "Europe/Warsaw",
   "anchorMonday": "2026-09-28",
   "anchorShift": "RANO",
@@ -266,8 +266,8 @@
       "note": ""
     },
     "2027-01-02": {
-      "templateGenerated": true,
-      "enabled": true,
+      "templateGenerated": false,
+      "enabled": false,
       "start": "19:00",
       "end": "23:00",
       "openEnded": false,
@@ -277,8 +277,8 @@
       "note": ""
     },
     "2027-01-03": {
-      "templateGenerated": true,
-      "enabled": true,
+      "templateGenerated": false,
+      "enabled": false,
       "start": "19:00",
       "end": "23:00",
       "openEnded": false,
